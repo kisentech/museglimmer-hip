@@ -17,7 +17,7 @@
 - **FQ4 グローバル KV キャッシュ（最大 1M コンテキスト）& GQA 共有 HIP カーネル**:
   - グローバル KV キャッシュは `fq4`（group size 32、4.06 KiB/tok、ローカル SWA-2048 は FP16 維持）または `f16`（13.0 KiB/tok）を選択可能。
   - **Prefill（GQA 共有 WMMA）**: 1 CTA あたり 4 Q ヘッドで `[16, 128]` LDS K/V タイルを共有し、`uint32` Q4 / `uint4` FP16 ベクトルロードを実行（42k 深度でグローバル Attention 約 2.6 倍高速化）。
-  - **Decode（CTA 内共有 Split-KV）**: 1 CTA あたり 4 Q ヘッドで 8 トークン単位の LDS K/V バッチを共有（`uint32` Q4 ベクトルロード）し、深度別バケット（`SPLIT_BUCKETS`、既定 `16,64,256`）を HIP Graph 化。
+  - **Decode（GQA 共有 WMMA FlashDecoding）**: 1 CTA で同一 `kv_h` に属する全ローカル Q ヘッド × `B` トークン（最大 64 クエリ）を FP16 WMMA で一括処理し、`[16, 128]` K/V タイルを 1 回だけロード（`uint32` Q4 / `uint4` FP16）、深度別 Split-KV バケット（`SPLIT_BUCKETS`、既定 `16,64,256`）を HIP Graph 化。
 - **OpenAI 互換 HTTP/SSE サーバ & 信頼性設計**:
   - エンドポイント: `/health`、`/v1/models`、`/v1/chat/completions`（SSE ストリーミング、tool calls、マルチモーダル画像、thinking/reasoning effort、`stream_options.include_usage` 対応）。
   - **リクエスト経路の非同期コピーからページング可能メモリを排除**: `save_state`、`restore_state`、画像埋め込みスプライス、`VisionEncoder::encode_image_rgb` はすべてデバイス別ピン留めリングバッファ（`PinnedStager`）経由で転送し、`main()` で `PR_SET_THP_DISABLE` を設定。リクエスト経路の HIP エラーは `handle_chat` の `try/catch` で安全に捕捉。
@@ -33,9 +33,9 @@
 |---|---:|---:|
 | Cold Prefill（約 4.7k トークン） | **660.1–664.1 tok/s** | 560.6 tok/s |
 | 深度別 Prefill（21.5k / 43.4k / 122–130k トークン） | **600 / 541–554 / 388–399 tok/s** | — |
-| Short Decode, `temp=0`（prose / coding / fiction） | **51.9 / 70.0 / 44.2 tok/s**（平均 **55.4**、23.3 vsteps/s） | 30.8 / 30.8 / 30.8 tok/s（平均 30.8） |
+| Short Decode, `temp=0`（prose / coding / fiction） | **53.0 / 78.0 / 44.5 tok/s**（平均 **58.5**、23.2 vsteps/s） | 30.8 / 30.8 / 30.8 tok/s（平均 30.8） |
 | Short Decode, `temp=1.0`（prose / coding / fiction） | **51.5 / 71.2 / 44.2 tok/s**（平均 **55.6**、22.9 vsteps/s） | — |
-| 深度別 Decode ステップ時間（5.5k / 43k / 130k トークン） | **53.6 / 63.9 / 92.0 ms/step** | — |
+| 深度別 Decode ステップ時間（5.4k / 43.2k / 130k トークン） | **51.6 / 55.3 / 64.9–65.2 ms/step**（122–130k で **48.9–49.7 tok/s**） | — |
 | Needle 検索（8k & 43k 5/50/95%、130k 50%） | **PASS** | — |
 | 品質 / コーディング / Vision 検証（`temp=0`） | 品質 **3/3**、コード **3/3**、Vision **PASS**（855 ms） | 品質 3/3、コード 3/3 |
 | トークナイザ照合（`bench/tokenizer_check.py`） | **0 / 12,509** 行不一致（170,128 トークン完全一致） | — |

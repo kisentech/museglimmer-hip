@@ -17,7 +17,7 @@ Designed for asymmetric dual-GPU consumer AMD hardware: **RX 7800 XT (`ROCm0`, `
 - **FQ4 global KV cache (up to 1M context) & GQA-shared HIP kernels**:
   - Global KV cache supports `fq4` (group size 32, 4.06 KiB/tok global; local SWA-2048 rings stay FP16) or `f16` (13.0 KiB/tok global).
   - **Prefill (GQA-shared WMMA)**: 4 Q heads per CTA share one `[16, 128]` LDS K/V tile with vectorized `uint32` Q4 / `uint4` FP16 loads (~2.6× faster global attention at 42k).
-  - **Decode (CTA-shared Split-KV)**: 4 Q heads per CTA share an 8-token LDS K/V batch with vectorized `uint32` Q4 loads and depth-scaled buckets (`SPLIT_BUCKETS`, default `16,64,256`) captured as HIP Graphs.
+  - **Decode (GQA-shared WMMA FlashDecoding)**: 1 CTA handles all local Q heads belonging to one `kv_h` × `B` tokens (up to 64 queries) via FP16 WMMA, reading each `[16, 128]` K/V tile once (`uint32` Q4 / `uint4` FP16 loads) with depth-scaled Split-KV buckets (`SPLIT_BUCKETS`, default `16,64,256`) captured as HIP Graphs.
 - **OpenAI-compatible HTTP/SSE server & engineering safeguards**:
   - Endpoints: `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE, tool calls, multimodal images, thinking/reasoning effort, `stream_options.include_usage`).
   - **No pageable memory in request-path async copies**: `save_state`, `restore_state`, image embedding splice, and `VisionEncoder::encode_image_rgb` stage through per-device pinned ring buffers (`PinnedStager`), and `main()` sets `PR_SET_THP_DISABLE`. Request-path HIP failures throw into `handle_chat`'s `try/catch` instead of terminating the process.
@@ -33,9 +33,9 @@ Hardware: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16), ROCm 10.2.0. M
 |---|---:|---:|
 | Cold prefill (~4.7k tokens) | **660.1–664.1 tok/s** | 560.6 tok/s |
 | Depth prefill (21.5k / 43.4k / 122–130k tokens) | **600 / 541–554 / 388–399 tok/s** | — |
-| Short decode, `temp=0` (prose / coding / fiction) | **51.9 / 70.0 / 44.2 tok/s** (avg **55.4**, 23.3 vsteps/s) | 30.8 / 30.8 / 30.8 tok/s (avg 30.8) |
+| Short decode, `temp=0` (prose / coding / fiction) | **53.0 / 78.0 / 44.5 tok/s** (avg **58.5**, 23.2 vsteps/s) | 30.8 / 30.8 / 30.8 tok/s (avg 30.8) |
 | Short decode, `temp=1.0` (prose / coding / fiction) | **51.5 / 71.2 / 44.2 tok/s** (avg **55.6**, 22.9 vsteps/s) | — |
-| Depth decode step time (5.5k / 43k / 130k tokens) | **53.6 / 63.9 / 92.0 ms/step** | — |
+| Depth decode step time (5.4k / 43.2k / 130k tokens) | **51.6 / 55.3 / 64.9–65.2 ms/step** (**48.9–49.7 tok/s** at 122–130k) | — |
 | Needle retrieval (8k & 43k 5/50/95%, 130k 50%) | **PASS** | — |
 | Quality / coding / vision checks (`temp=0`) | **3/3** quality, **3/3** code, **PASS** vision (855 ms) | 3/3 quality, 3/3 code |
 | Tokenizer oracle (`bench/tokenizer_check.py`) | **0 / 12,509** line mismatches (170,128 tokens) | — |

@@ -780,6 +780,279 @@ __global__ void k_glimmer_decode_reduce_gated(const float * __restrict__ split_o
 }
 
 // ============================================================================
+// 4b. GQA-Shared FP16 WMMA FlashDecoding (Split-KV for Global Layers)
+//     1 CTA handles ALL local Q heads belonging to one kv_h x B batch tokens (up to 16*4=64 queries).
+//     8 waves = 256 threads = 2 query-tile groups (wg=0..1) x 4 waves/group (32 dims/wave).
+//     Reads each [16, 128] K/V tile ONCE (vectorized uint32 Q4 / uint4 FP16) for all 16*B queries.
+// ============================================================================
+template <int B, bool USE_Q4>
+__global__ void k_glimmer_decode_splitk_wmma(const float * __restrict__ q,
+                                             const __half * __restrict__ k_f16, const __half * __restrict__ v_f16,
+                                             const uint8_t * __restrict__ k_q4, const __half * __restrict__ ks_q4, const __half * __restrict__ ko_q4,
+                                             const uint8_t * __restrict__ v_q4, const __half * __restrict__ vs_q4, const __half * __restrict__ vo_q4,
+                                             float * __restrict__ split_o, float * __restrict__ split_ml,
+                                             int32_t n_head_local, int32_t q_head_off, int32_t n_kv, int32_t qpkv_global, int32_t kv_cap,
+                                             int32_t is_global, int32_t n_splits,
+                                             const StepParams * __restrict__ d_params) {
+    constexpr int   HD    = 128;
+    constexpr float SCALE = ModelConfig::kAttnScale;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    const int first_kv = q_head_off / qpkv_global;
+    const int kv_h     = first_kv + blockIdx.x;
+    const int h_beg    = max(0, kv_h * qpkv_global - q_head_off);
+    const int h_end    = min(n_head_local, (kv_h + 1) * qpkv_global - q_head_off);
+    const int n_h      = h_end - h_beg;
+    const int M        = n_h * B; // <= 64
+    const int sp       = blockIdx.y;
+
+    const int pos_start = d_params->pos_start;
+    const int max_seq   = pos_start + B;
+    const int win_lo    = is_global ? 0 : max(0, pos_start + 1 - ModelConfig::kSlidingWindow);
+    const int total_len = max_seq - win_lo;
+    const int chunk     = (total_len + n_splits - 1) / n_splits;
+    const int t_start   = win_lo + sp * chunk;
+    const int t_end     = min(max_seq, t_start + chunk);
+
+    const int tid  = threadIdx.x; // 0..255
+    if (t_start >= t_end) {
+        if (tid < M) {
+            const int bt = tid % B;
+            const int h  = h_beg + (tid / B);
+            const size_t sp_idx = (static_cast<size_t>(bt) * n_head_local + h) * n_splits + sp;
+            split_ml[sp_idx * 2 + 0] = -1e30f;
+            split_ml[sp_idx * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ _Float16 s_q[64][HD + 8];
+    __shared__ _Float16 s_k[16][HD + 8];
+    __shared__ _Float16 s_v[16][HD + 8];
+    __shared__ float    s_sc[2][4][16][16];
+    __shared__ _Float16 s_p[2][16][16];
+    __shared__ float    s_m[64];
+    __shared__ float    s_l[64];
+    __shared__ float    s_eo[2][16];
+
+    const int wg   = tid >> 7;       // 0..1
+    const int wid  = (tid >> 5) & 3; // 0..3 (32 dims per wave)
+    const int lane = tid & 31;
+    const int r    = lane & 15;
+    [[maybe_unused]] const int kh = lane >> 4;
+
+    const size_t q_stride  = static_cast<size_t>(n_head_local) * HD;
+    const size_t kv_stride = static_cast<size_t>(n_kv) * HD;
+
+    // Load all M queries (<= 64) into s_q[64][HD+8]
+    for (int idx = tid; idx < 64 * HD; idx += 256) {
+        const int m = idx >> 7;
+        const int d = idx & 127;
+        if (m < M) {
+            const int bt = m % B;
+            const int h  = h_beg + (m / B);
+            s_q[m][d] = static_cast<_Float16>(q[static_cast<size_t>(bt) * q_stride + h * HD + d] * SCALE);
+        } else {
+            s_q[m][d] = static_cast<_Float16>(0.0f);
+        }
+    }
+    if (tid < 64) {
+        s_m[tid] = -1e30f;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    f32x8_t o_acc[2][2];
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        o_acc[pass][0] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        o_acc[pass][1] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    }
+
+    const int d_wave  = wid * 32;
+    const int n_pass  = (M > 32) ? 2 : 1;
+
+    for (int t0 = t_start; t0 < t_end; t0 += 16) {
+        const int n_valid = min(16, t_end - t0);
+        if constexpr (USE_Q4) {
+            const int grp_id = tid >> 2;    // 0..63 -> 16 tokens x 4 groups
+            const int kv     = grp_id >> 2; // 0..15
+            const int gr     = grp_id & 3;  // 0..3
+            const int sub    = tid & 3;     // 0..3 (4 bytes = 8 nibbles)
+            const int d_base = gr * 32 + sub * 4;
+            if (kv < n_valid) {
+                const int t    = t0 + kv;
+                const int slot = is_global ? t : (t % kv_cap);
+                const size_t gidx = (static_cast<size_t>(slot) * n_kv + kv_h) * 4 + gr;
+                const float ks = __half2float(ks_q4[gidx]);
+                const float ko = __half2float(ko_q4[gidx]);
+                const uint32_t kword = *reinterpret_cast<const uint32_t *>(&k_q4[gidx * 16 + sub * 4]);
+                const float vs = __half2float(vs_q4[gidx]);
+                const float vo = __half2float(vo_q4[gidx]);
+                const uint32_t vword = *reinterpret_cast<const uint32_t *>(&v_q4[gidx * 16 + sub * 4]);
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t kb = (kword >> (b * 8)) & 0xFFu;
+                    s_k[kv][d_base + b]      = static_cast<_Float16>((static_cast<float>(kb & 0x0Fu) + ko) * ks);
+                    s_k[kv][d_base + 16 + b] = static_cast<_Float16>((static_cast<float>(kb >> 4)    + ko) * ks);
+                    const uint32_t vb = (vword >> (b * 8)) & 0xFFu;
+                    s_v[kv][d_base + b]      = static_cast<_Float16>((static_cast<float>(vb & 0x0Fu) + vo) * vs);
+                    s_v[kv][d_base + 16 + b] = static_cast<_Float16>((static_cast<float>(vb >> 4)    + vo) * vs);
+                }
+            } else {
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    s_k[kv][d_base + b]      = static_cast<_Float16>(0.0f);
+                    s_k[kv][d_base + 16 + b] = static_cast<_Float16>(0.0f);
+                    s_v[kv][d_base + b]      = static_cast<_Float16>(0.0f);
+                    s_v[kv][d_base + 16 + b] = static_cast<_Float16>(0.0f);
+                }
+            }
+        } else {
+            const int kv     = tid >> 4; // 0..15
+            const int j      = tid & 15; // 0..15 -> 8 dims
+            const int d_base = j * 8;
+            if (kv < n_valid) {
+                const int t    = t0 + kv;
+                const int slot = is_global ? t : (t % kv_cap);
+                const size_t off = static_cast<size_t>(slot) * kv_stride + kv_h * HD + d_base;
+                *reinterpret_cast<uint4 *>(&s_k[kv][d_base]) = *reinterpret_cast<const uint4 *>(k_f16 + off);
+                *reinterpret_cast<uint4 *>(&s_v[kv][d_base]) = *reinterpret_cast<const uint4 *>(v_f16 + off);
+            } else {
+                const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4 *>(&s_k[kv][d_base]) = zero;
+                *reinterpret_cast<uint4 *>(&s_v[kv][d_base]) = zero;
+            }
+        }
+        __syncthreads();
+
+        for (int pass = 0; pass < n_pass; ++pass) {
+            const int qb     = pass * 2 + wg;
+            const int q_base = qb * 16;
+
+            // S = K[16 kv x 16 d] @ Q[16 q x 16 d]^T -> D[row = kv, col = q_tok]
+            f32x8_t sc = { 0, 0, 0, 0, 0, 0, 0, 0 };
+#pragma unroll
+            for (int di = 0; di < 2; ++di) {
+                const int d0 = d_wave + di * 16;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                const f16x8_t ka   = *reinterpret_cast<const f16x8_t *>(&s_k[r][d0 + kh * 8]);
+                const f16x8_t qb_v = *reinterpret_cast<const f16x8_t *>(&s_q[q_base + r][d0 + kh * 8]);
+#else
+                const f16x16_t ka   = *reinterpret_cast<const f16x16_t *>(&s_k[r][d0]);
+                const f16x16_t qb_v = *reinterpret_cast<const f16x16_t *>(&s_q[q_base + r][d0]);
+#endif
+                sc = wmma_f16_16x16x16(ka, qb_v, sc);
+            }
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                s_sc[wg][wid][wmma_row(lane, l)][r] = sc[l];
+            }
+            __syncthreads();
+
+            // Online softmax: 2 groups x 16 queries = 32 threads in parallel
+            if (wid == 0 && lane < 16) {
+                const int qt    = lane;
+                const int m_idx = q_base + qt;
+                if (m_idx < M) {
+                    const int bt = m_idx % B;
+                    const int pq = pos_start + bt;
+                    float m_tile = -1e30f;
+                    float vals[16];
+#pragma unroll
+                    for (int kv = 0; kv < 16; ++kv) {
+                        const int pk = t0 + kv;
+                        const bool ok = (kv < n_valid) && (pk <= pq) && (is_global || (pq - pk) < ModelConfig::kSlidingWindow);
+                        if (ok) {
+                            const float v = s_sc[wg][0][kv][qt] + s_sc[wg][1][kv][qt] +
+                                            s_sc[wg][2][kv][qt] + s_sc[wg][3][kv][qt];
+                            vals[kv] = v;
+                            m_tile = fmaxf(m_tile, v);
+                        } else {
+                            vals[kv] = -1e30f;
+                        }
+                    }
+                    const float m_old = s_m[m_idx];
+                    const float m_new = fmaxf(m_old, m_tile);
+                    const float eo    = (m_old > -1e29f) ? exp2f((m_old - m_new) * LOG2E) : 0.0f;
+                    float ls = s_l[m_idx] * eo;
+#pragma unroll
+                    for (int kv = 0; kv < 16; ++kv) {
+                        const float p = (vals[kv] > -1e29f) ? exp2f((vals[kv] - m_new) * LOG2E) : 0.0f;
+                        s_p[wg][qt][kv] = static_cast<_Float16>(p);
+                        ls += p;
+                    }
+                    s_eo[wg][qt] = eo;
+                    s_m[m_idx]   = m_new;
+                    s_l[m_idx]   = ls;
+                } else {
+                    s_eo[wg][qt] = 1.0f;
+#pragma unroll
+                    for (int kv = 0; kv < 16; ++kv) s_p[wg][qt][kv] = static_cast<_Float16>(0.0f);
+                }
+            }
+            __syncthreads();
+
+            // Rescale o_acc by eo and accumulate O += P[16 q x 16 kv] @ V[16 kv x 16 d]
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) o_acc[pass][c][l] *= s_eo[wg][wmma_row(lane, l)];
+            }
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            const f16x8_t pa = *reinterpret_cast<const f16x8_t *>(&s_p[wg][r][kh * 8]);
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                f16x8_t vb;
+                const int dcol = d_wave + c * 16 + r;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vb[i] = s_v[kh * 8 + i][dcol];
+                o_acc[pass][c] = wmma_f16_16x16x16(pa, vb, o_acc[pass][c]);
+            }
+#else
+            const f16x16_t pa = *reinterpret_cast<const f16x16_t *>(&s_p[wg][r][0]);
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                f16x16_t vb;
+                const int dcol = d_wave + c * 16 + r;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) vb[i] = s_v[i][dcol];
+                o_acc[pass][c] = wmma_f16_16x16x16(pa, vb, o_acc[pass][c]);
+            }
+#endif
+            __syncthreads();
+        }
+    }
+
+    // Write split_o and split_ml
+    for (int pass = 0; pass < n_pass; ++pass) {
+        const int qb     = pass * 2 + wg;
+        const int q_base = qb * 16;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int dcol = d_wave + c * 16 + r;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int m_idx = q_base + wmma_row(lane, l);
+                if (m_idx < M) {
+                    const int bt = m_idx % B;
+                    const int h  = h_beg + (m_idx / B);
+                    const size_t sp_idx = (static_cast<size_t>(bt) * n_head_local + h) * n_splits + sp;
+                    split_o[sp_idx * HD + dcol] = o_acc[pass][c][l];
+                }
+            }
+        }
+    }
+    if (tid < M) {
+        const int bt = tid % B;
+        const int h  = h_beg + (tid / B);
+        const size_t sp_idx = (static_cast<size_t>(bt) * n_head_local + h) * n_splits + sp;
+        split_ml[sp_idx * 2 + 0] = s_m[tid];
+        split_ml[sp_idx * 2 + 1] = s_l[tid];
+    }
+}
+
+// ============================================================================
 // 5. Native RDNA3 & RDNA4 FP16 WMMA FlashAttention-2 Prefill (head_dim=128)
 //    4 waves = 128 threads, 32 head dims per wave (2 x 16x16 tiles).
 //    Templated over BQ (16 * BQ queries per CTA) to amortise K/V tile reads 2x-4x.
@@ -1459,9 +1732,34 @@ void launch_glimmer_attn_decode_gated(const float * q, const float * gate,
                                       int32_t n_head_local, int32_t q_head_off, int32_t n_kv, int32_t qpkv_global, int32_t kv_cap,
                                       int32_t is_global, KvCacheMode kv_mode,
                                       int32_t n_splits, const StepParams * d_params, int32_t batch, hipStream_t stream) {
+    static const bool env_dec_wmma = []() {
+        const char * s = std::getenv("MUSE_DECODE_WMMA");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    const bool use_q4 = (is_global && kv_mode == KvCacheMode::FQ4);
+
+    if (env_dec_wmma && is_global && qpkv_global * batch <= 64) {
+        const int32_t first_kv    = q_head_off / qpkv_global;
+        const int32_t last_kv     = (q_head_off + n_head_local - 1) / qpkv_global;
+        const int32_t n_kv_active = last_kv - first_kv + 1;
+        const dim3 grid(n_kv_active, n_splits);
+        if (!use_q4) {
+            if (batch == 1)      k_glimmer_decode_splitk_wmma<1, false><<<grid, 256, 0, stream>>>(q, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+            else if (batch == 2) k_glimmer_decode_splitk_wmma<2, false><<<grid, 256, 0, stream>>>(q, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+            else if (batch == 3) k_glimmer_decode_splitk_wmma<3, false><<<grid, 256, 0, stream>>>(q, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+            else                 k_glimmer_decode_splitk_wmma<4, false><<<grid, 256, 0, stream>>>(q, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+        } else {
+            if (batch == 1)      k_glimmer_decode_splitk_wmma<1, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+            else if (batch == 2) k_glimmer_decode_splitk_wmma<2, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+            else if (batch == 3) k_glimmer_decode_splitk_wmma<3, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+            else                 k_glimmer_decode_splitk_wmma<4, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+        }
+        k_glimmer_decode_reduce_gated<<<dim3(n_head_local, batch), 128, 0, stream>>>(split_o, split_ml, gate, out, n_head_local, n_splits);
+        return;
+    }
+
     const dim3 grid((n_head_local + 3) >> 2, n_splits);
     const int32_t block = 128;
-    const bool use_q4 = (is_global && kv_mode == KvCacheMode::FQ4);
 
     if (!use_q4) {
         if (batch == 1)      k_glimmer_decode_splitk<1, false><<<grid, block, 0, stream>>>(q, k_cache_f16, v_cache_f16, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
