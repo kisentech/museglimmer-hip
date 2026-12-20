@@ -1,0 +1,10 @@
+build/
+server.log*
+server.pid
+__pycache__/
+*.gpu
+api.key
+start.local.sh
+PLAN-FIX.md
+bench/res_*.log
+bench/res_*.json

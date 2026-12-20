@@ -1,0 +1,92 @@
+# museglimmer-hip
+
+[English README](README.md)
+
+**`Muse-Glimmer-1.5-30B-INT4`**（**DFlash-2** 投機的デコーディングおよび **ViT-G/14** Vision 対応）を `llama.cpp` や Python/vLLM に依存せず、`safetensors` チェックポイントから直接推論する単一 C++20/HIP 推論エンジン＋OpenAI 互換 HTTP/SSE サーバです。
+
+対象環境: 非対称デュアル GPU **RX 7800 XT (`ROCm0`, `gfx1101`, 16 GB, PCIe Gen3 x4) + RX 9060 XT (`ROCm1`, `gfx1200`, 16 GB, PCIe Gen4 x16) / ROCm 10**
+
+## 主な特徴
+
+- **`safetensors` 直読み（GGUF 変換不要）**:
+  - `Muse-Glimmer-1.5-30B-INT4`（52 層: ローカル SWA-2048 39 層 + グローバル 13 層、hidden 6656、FFN 19968、32 Q / 2 KV ヘッド、語彙 202048）を直接ロード。
+  - **DFlash-2** 投機的ドラフタ（`Muse-Glimmer-1.5-30B-INT4-assistant`、5 層、block size 16）と **ViT-G/14** Vision エンコーダ（50 層、GPU 1 配置）をサポート。
+- **BIA-TP（帯域比に応じた非対称テンソル並列）**:
+  - メモリ帯域比に合わせて計算・重みを分割（`FFN 12544:7424`、`Q 20:12`、`vocab 126976:75072`、`DFlash-2 KV 5:3`）。K/V ヘッドは両カードに複製保持し、カード間の KV 同期を排除。
+  - PCIe P2P 不要のホストステージング Coherent AllReduce を使用。
+- **FQ4 グローバル KV キャッシュ（最大 1M コンテキスト）**:
+  - グローバル KV キャッシュは `fq4`（group size 32、4.06 KiB/tok、ローカル SWA-2048 は FP16 維持）または `f16`（13.0 KiB/tok）を選択可能。
+  - Split-KV デコードバケット（`SPLIT_BUCKETS`、既定 `16,64,256`）および HIP Graph に対応。
+- **OpenAI 互換 HTTP/SSE サーバ & 信頼性設計**:
+  - エンドポイント: `/health`、`/v1/models`、`/v1/chat/completions`（SSE ストリーミング、tool calls、マルチモーダル画像、thinking/reasoning effort 対応）。
+  - **リクエスト経路の非同期コピーからページング可能メモリを排除**: `save_state`、`restore_state`、画像埋め込みスプライス、`VisionEncoder::encode_image_rgb` はすべてデバイス別ピン留めリングバッファ（`PinnedStager`）経由で転送し、`main()` で `PR_SET_THP_DISABLE` を設定。
+  - **上限付き AllReduce / broadcast スピン**: `wall_clock64()` による 10 秒上限と `ar_error` 短絡で、バスハングの代わりに終了コード 3 で抜け、`supervise.sh` により復旧可能。
+  - **認証・入力検証**: ボディ読み込み前にヘッダと `Authorization` を検証し、非ループバックバインド時に `api.key` が無ければフェイルクローズ。呼び出し側テキストの特殊トークン偽造を無害化。
+  - **プレフィックスキャッシュ**: ホスト RAM 上で 4 GiB 上限（新規確保前に LRU 退避）。トークン ID 列と 128-bit 画像ハッシュの両方を追跡。
+
+## 実測ベンチマーク（`CTX=1048576`, `kv=fq4`, DFlash-2 B=4 graph）
+
+計測環境: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16)、`bench/compare_glimmer.py` による実測。
+
+| 項目 | `museglimmer-hip` (DFlash-2, `fq4`, 1M ctx) | `llama.cpp` INT4-Q4_K (no draft) |
+|---|---:|---:|
+| Cold Prefill（約 4.7k トークン） | **596.1 tok/s** | 560.6 tok/s |
+| Short Decode, `temp=0`（prose / coding / fiction） | **56.9 / 74.5 / 45.3 tok/s**（平均 **58.9**） | 30.8 / 30.8 / 30.8 tok/s（平均 30.8） |
+| ドラフト採択率, `temp=0`（prose / coding / fiction） | 48.1% / 73.3% / 31.2% | — |
+| Short Decode, `temp=1.0`（prose / coding / fiction） | **51.5 / 71.0 / 42.1 tok/s**（平均 **54.9**） | — |
+| 品質 / コーディング検証（`temp=0`） | 品質 **3/3**、コード **3/3** | 品質 3/3、コード 3/3 |
+| ピーク VRAM（short bench, RX 7800 XT / RX 9060 XT） | **14,462 / 11,532 MiB**（空き 1,906 / 4,772 MiB） | 8,878 / 8,680 MiB |
+
+DFlash-2 および ViT-G/14 Vision 有効時のフルロード所要時間は約 7.85 秒です。
+
+## ビルド
+
+ROCm / HIP（`amdclang++`）、CMake >= 3.24、`libjpeg`、`libpng` が必要です。ROCm が `/opt/rocm` または `$HOME/rocm-10/install` 以外にある場合は `ROCM_PATH` を、対象 GPU アーキテクチャを変更する場合は `CMAKE_HIP_ARCHITECTURES`（既定: `gfx1101;gfx1200`）を指定してください。
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j $(nproc)
+```
+
+## 起動 / 停止
+
+`./start.sh` と `./stop.sh` を使用してください（`start.sh` はピン留めコヒーレントバッファが zram へスワップされないよう、`systemd-run --user --scope -p MemorySwapMax=0` 配下で `supervise.sh` を起動し、非 0 終了時に自動再起動します）。
+
+```bash
+export MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-INT4
+export DFLASH_DIR=/path/to/Muse-Glimmer-1.5-30B-INT4-assistant  # 空で無効化
+./start.sh
+./stop.sh
+```
+
+環境固有のパスを固定したい場合は、`.gitignore` 対象の `start.local.sh` を作成し、`MODEL_DIR` / `DFLASH_DIR` / `API_KEY_FILE` を export して `exec ./start.sh "$@"` を呼ぶと便利です。
+
+### `start.sh` 環境変数
+
+| 変数 | 既定値 | 用途 |
+|---|---|---|
+| `MODEL_DIR` | `./Muse-Glimmer-1.5-30B-INT4` | Safetensors モデルディレクトリ |
+| `DFLASH_DIR` | `./Muse-Glimmer-1.5-30B-INT4-assistant` | DFlash-2 アシスタントディレクトリ（空で無効化） |
+| `CTX` | `1048576` | 最大コンテキスト長 |
+| `KV` | `fq4` | グローバル KV キャッシュ形式（`fq4` または `f16`） |
+| `VISION` | `1` | GPU 1 上で ViT-G/14 Vision エンコーダを有効化 |
+| `MAX_IMG_TOK` | `1024` | 1 画像あたりの最大画像トークン数 |
+| `HOST` / `PORT` | `0.0.0.0` / `8080` | バインドアドレスとポート |
+| `API_KEY_FILE` | `./api.key` | Bearer トークンファイル（非ループバック時は必須、`ALLOW_NO_AUTH=1` で回避可） |
+| `ALLOW_NO_AUTH` | `0` | `1` で API キー無しでも非ループバックバインドを許可 |
+| `SPLIT_BUCKETS` | `16,64,256` | Split-KV デコードバケット（`<32k`, `<128k`, `>=128k`） |
+| `LOG_CACHE_MISS` | `0` | `1` でプレフィックスキャッシュミス時のスニペットを記録 |
+
+## ベンチマーク・セルフテスト
+
+- `./build/museglimmer-hip --probe` — VRAM/PCIe 帯域、`wall_clock64` レート、AllReduce レイテンシ計測
+- `MODEL_DIR=/path/to/model DFLASH_DIR=/path/to/assistant bench/restore_selftest.sh` — メモリ負荷下での `--selftest-restore` ストレステストとカーネルフォールト検査
+- `bench/switch_thrash.py` — 会話切替ストレステスト
+- `MODEL_DIR=/path/to/model bench/tokenizer_check.py` — `o200k_base` プリトークナイザ＋BPE オラクル照合（`--tokenize-stdin`）
+- `bench/compare_glimmer.py` — 4.7k prefill、実タスク decode（`verify_steps`）、品質・コーディング、4 Hz VRAM 計測
+- `bench/depth_tg.py` — 8k〜128k 深度での prefill / decode / needle 検索
+- `bench/sampling_check.py` — 温度 0.2〜2.0 での事実回答精度スイープ
+
+## ライセンス
+
+[MIT](LICENSE)
