@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -603,22 +606,53 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
         return 512; // xhigh default
     };
 
+    auto replace_all = [](std::string s, const char * from, const char * to) -> std::string {
+        const size_t flen = std::strlen(from);
+        const size_t tlen = std::strlen(to);
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, flen, to);
+            pos += tlen;
+        }
+        return s;
+    };
+
     std::string sys_instructions;
     size_t start_idx = 0;
     if (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer")) {
         sys_instructions = render_msg_content(msgs[0]);
+        sys_instructions = replace_all(std::move(sys_instructions), "Reasoning effort", "Reasoning strength");
+        sys_instructions = replace_all(std::move(sys_instructions), "Reasoning Effort", "Reasoning Strength");
+        sys_instructions = replace_all(std::move(sys_instructions), "reasoning effort", "reasoning strength");
+        sys_instructions = replace_all(std::move(sys_instructions), "REASONING EFFORT", "REASONING STRENGTH");
         start_idx = 1;
     }
 
     std::string sys = "You are an open source large language model trained by Meta Superintelligence Labs\n\n";
     sys += "Knowledge cutoff: 2026-02-28.\n\n";
+    if (!(std::getenv("MUSE_OMIT_CURRENT_DATE") && std::strcmp(std::getenv("MUSE_OMIT_CURRENT_DATE"), "1") == 0)) {
+        const std::time_t now = std::time(nullptr);
+        std::tm lt {};
+        if (localtime_r(&now, &lt)) {
+            char dbuf[32];
+            if (std::strftime(dbuf, sizeof(dbuf), "%Y-%m-%d", &lt) > 0) {
+                sys += std::string("Current date: ") + dbuf + ".\n\n";
+            }
+        }
+    }
     if (!sys_instructions.empty()) {
         sys += sys_instructions + "\n\n";
     }
     if (!tools.empty()) {
         sys += render_tool_defs_glimmer(tools) + "\n\n";
     }
-    if (!reasoning_effort.empty()) {
+    bool has_reasoning_strength = false;
+    if (!sys_instructions.empty()) {
+        std::string low = sys_instructions;
+        for (char & c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        has_reasoning_strength = (low.find("reasoning strength:") != std::string::npos);
+    }
+    if (!reasoning_effort.empty() && !has_reasoning_strength) {
         sys += "Reasoning strength: " + std::to_string(effort_strength(reasoning_effort)) + ".\n\n";
     }
     sys += "Use the appropriate recipient for each message:\n\n"

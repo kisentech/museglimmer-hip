@@ -547,6 +547,7 @@ __global__ void k_glimmer_attn_prep(const float * __restrict__ q_in,
 // ============================================================================
 // 4. Split-K Decode Attention (FP16 & fractional_q4 gs=32 global KV)
 //    1 warp per Q-head; blockIdx.x = kv_h, blockIdx.y = split.
+//    4 waves (128 threads) per CTA = 4 Q heads sharing one kv_h in LDS (TK=8 tokens).
 //    Each lane holds 4 head dims (d = lane, lane+32, lane+64, lane+96) for exact Q4 alignment.
 // ============================================================================
 template <int B, bool USE_Q4>
@@ -559,14 +560,21 @@ __global__ void k_glimmer_decode_splitk(const float * __restrict__ q,
                                         int32_t is_global, int32_t n_splits,
                                         const StepParams * __restrict__ d_params) {
     constexpr int   HD    = 128;
+    constexpr int   TK    = 8;
     constexpr float SCALE = ModelConfig::kAttnScale;
     constexpr float LOG2E = 1.4426950408889634f;
 
-    const int h    = blockIdx.x * 4 + (threadIdx.x / kWaveSize);
-    const int sp   = blockIdx.y;
-    const int lane = threadIdx.x % kWaveSize;
-    if (h >= n_head_local) return;
-    const int kv_h = (q_head_off + h) / qpkv_global;
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int h0       = blockIdx.x * 4;
+    const int h        = h0 + wid;
+    const int sp       = blockIdx.y;
+    const bool active  = (h < n_head_local);
+    const int h_last   = min(h0 + 3, n_head_local - 1);
+    const int kv_h0    = (q_head_off + h0) / qpkv_global;
+    const int kv_h_end = (q_head_off + h_last) / qpkv_global;
+    const bool shared_kv = (kv_h0 == kv_h_end);
 
     const int pos_start = d_params->pos_start;
     const int max_seq   = pos_start + B;
@@ -577,7 +585,7 @@ __global__ void k_glimmer_decode_splitk(const float * __restrict__ q,
     const int t_end     = min(max_seq, t_start + chunk);
 
     if (t_start >= t_end) {
-        if (lane == 0) {
+        if (active && lane == 0) {
 #pragma unroll
             for (int bt = 0; bt < B; ++bt) {
                 const size_t sp_idx = (static_cast<size_t>(bt) * n_head_local + h) * n_splits + sp;
@@ -589,73 +597,161 @@ __global__ void k_glimmer_decode_splitk(const float * __restrict__ q,
     }
 
     const int d0 = lane, d1 = lane + 32, d2 = lane + 64, d3 = lane + 96;
-    const int l16 = lane & 15, hi_nib = lane >> 4;
     const size_t q_stride  = static_cast<size_t>(n_head_local) * HD;
     const size_t kv_stride = static_cast<size_t>(n_kv) * HD;
 
     float qr[B][4], acc[B][4], m_max[B], l_sum[B];
-#pragma unroll
-    for (int bt = 0; bt < B; ++bt) {
-        const float * qp = q + static_cast<size_t>(bt) * q_stride + h * HD;
-        qr[bt][0] = qp[d0] * SCALE; qr[bt][1] = qp[d1] * SCALE;
-        qr[bt][2] = qp[d2] * SCALE; qr[bt][3] = qp[d3] * SCALE;
-        m_max[bt] = -1e30f; l_sum[bt] = 0.0f;
-        acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
-    }
-
-    for (int t = t_start; t < t_end; ++t) {
-        const int slot = is_global ? t : (t % kv_cap);
-        float kv0, kv1, kv2, kv3, vv0, vv1, vv2, vv3;
-        if constexpr (!USE_Q4) {
-            const size_t off = static_cast<size_t>(slot) * kv_stride + kv_h * HD;
-            kv0 = __half2float(k_f16[off + d0]); kv1 = __half2float(k_f16[off + d1]);
-            kv2 = __half2float(k_f16[off + d2]); kv3 = __half2float(k_f16[off + d3]);
-            vv0 = __half2float(v_f16[off + d0]); vv1 = __half2float(v_f16[off + d1]);
-            vv2 = __half2float(v_f16[off + d2]); vv3 = __half2float(v_f16[off + d3]);
-        } else {
-            const size_t gb = (static_cast<size_t>(slot) * n_kv + kv_h) * 4;
-            float kd[4], vd[4];
-#pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const uint8_t kb = k_q4[(gb + g) * 16 + l16];
-                const int kq = hi_nib ? (kb >> 4) : (kb & 0x0F);
-                kd[g] = (static_cast<float>(kq) + __half2float(ko_q4[gb + g])) * __half2float(ks_q4[gb + g]);
-                const uint8_t vb = v_q4[(gb + g) * 16 + l16];
-                const int vq = hi_nib ? (vb >> 4) : (vb & 0x0F);
-                vd[g] = (static_cast<float>(vq) + __half2float(vo_q4[gb + g])) * __half2float(vs_q4[gb + g]);
-            }
-            kv0 = kd[0]; kv1 = kd[1]; kv2 = kd[2]; kv3 = kd[3];
-            vv0 = vd[0]; vv1 = vd[1]; vv2 = vd[2]; vv3 = vd[3];
-        }
+    if (active) {
 #pragma unroll
         for (int bt = 0; bt < B; ++bt) {
-            const int pq = pos_start + bt;
-            if (t <= pq && (is_global || (pq - t) < ModelConfig::kSlidingWindow)) {
-                const float dot   = qr[bt][0]*kv0 + qr[bt][1]*kv1 + qr[bt][2]*kv2 + qr[bt][3]*kv3;
-                const float score = warp_reduce_sum(dot);
-                const float m_new = fmaxf(m_max[bt], score);
-                const float eo    = exp2f((m_max[bt] - m_new) * LOG2E);
-                const float ec    = exp2f((score - m_new) * LOG2E);
-                acc[bt][0] = fmaf(ec, vv0, acc[bt][0] * eo);
-                acc[bt][1] = fmaf(ec, vv1, acc[bt][1] * eo);
-                acc[bt][2] = fmaf(ec, vv2, acc[bt][2] * eo);
-                acc[bt][3] = fmaf(ec, vv3, acc[bt][3] * eo);
-                l_sum[bt]  = l_sum[bt] * eo + ec;
-                m_max[bt]  = m_new;
+            const float * qp = q + static_cast<size_t>(bt) * q_stride + h * HD;
+            qr[bt][0] = qp[d0] * SCALE; qr[bt][1] = qp[d1] * SCALE;
+            qr[bt][2] = qp[d2] * SCALE; qr[bt][3] = qp[d3] * SCALE;
+            m_max[bt] = -1e30f; l_sum[bt] = 0.0f;
+            acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
+        }
+    }
+
+    __shared__ float s_k[TK][HD];
+    __shared__ float s_v[TK][HD];
+
+    if (shared_kv) {
+        for (int t0 = t_start; t0 < t_end; t0 += TK) {
+            const int n_valid = min(TK, t_end - t0);
+            if constexpr (USE_Q4) {
+                const int grp_id = tid >> 2;      // 0..31 -> 8 tokens x 4 groups
+                const int tk     = grp_id >> 2;   // 0..7
+                const int g      = grp_id & 3;    // 0..3
+                const int sub    = tid & 3;       // 0..3 (4 bytes = 8 nibbles)
+                if (tk < n_valid) {
+                    const int t = t0 + tk;
+                    const int slot = is_global ? t : (t % kv_cap);
+                    const size_t gidx = (static_cast<size_t>(slot) * n_kv + kv_h0) * 4 + g;
+                    const float ks = __half2float(ks_q4[gidx]);
+                    const float ko = __half2float(ko_q4[gidx]);
+                    const uint32_t kword = *reinterpret_cast<const uint32_t *>(&k_q4[gidx * 16 + sub * 4]);
+                    const float vs = __half2float(vs_q4[gidx]);
+                    const float vo = __half2float(vo_q4[gidx]);
+                    const uint32_t vword = *reinterpret_cast<const uint32_t *>(&v_q4[gidx * 16 + sub * 4]);
+                    const int d_base = g * 32 + sub * 4;
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t kb = (kword >> (b * 8)) & 0xFFu;
+                        s_k[tk][d_base + b]      = (static_cast<float>(kb & 0x0Fu) + ko) * ks;
+                        s_k[tk][d_base + 16 + b] = (static_cast<float>(kb >> 4)    + ko) * ks;
+                        const uint32_t vb = (vword >> (b * 8)) & 0xFFu;
+                        s_v[tk][d_base + b]      = (static_cast<float>(vb & 0x0Fu) + vo) * vs;
+                        s_v[tk][d_base + 16 + b] = (static_cast<float>(vb >> 4)    + vo) * vs;
+                    }
+                }
+            } else {
+                const int tk = tid >> 4; // 0..7
+                const int j  = tid & 15; // 0..15 -> 8 dims
+                if (tk < n_valid) {
+                    const int t = t0 + tk;
+                    const int slot = is_global ? t : (t % kv_cap);
+                    const int d_base = j * 8;
+                    const size_t off = static_cast<size_t>(slot) * kv_stride + kv_h0 * HD + d_base;
+                    const __half2 * kp = reinterpret_cast<const __half2 *>(k_f16 + off);
+                    const __half2 * vp = reinterpret_cast<const __half2 *>(v_f16 + off);
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const float2 kf = __half22float2(kp[u]);
+                        const float2 vf = __half22float2(vp[u]);
+                        s_k[tk][d_base + u * 2 + 0] = kf.x;
+                        s_k[tk][d_base + u * 2 + 1] = kf.y;
+                        s_v[tk][d_base + u * 2 + 0] = vf.x;
+                        s_v[tk][d_base + u * 2 + 1] = vf.y;
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (active) {
+                for (int tk = 0; tk < n_valid; ++tk) {
+                    const int t = t0 + tk;
+                    const float kv0 = s_k[tk][d0], kv1 = s_k[tk][d1], kv2 = s_k[tk][d2], kv3 = s_k[tk][d3];
+                    const float vv0 = s_v[tk][d0], vv1 = s_v[tk][d1], vv2 = s_v[tk][d2], vv3 = s_v[tk][d3];
+#pragma unroll
+                    for (int bt = 0; bt < B; ++bt) {
+                        const int pq = pos_start + bt;
+                        if (t <= pq && (is_global || (pq - t) < ModelConfig::kSlidingWindow)) {
+                            const float dot   = qr[bt][0]*kv0 + qr[bt][1]*kv1 + qr[bt][2]*kv2 + qr[bt][3]*kv3;
+                            const float score = warp_reduce_sum(dot);
+                            const float m_new = fmaxf(m_max[bt], score);
+                            const float eo    = exp2f((m_max[bt] - m_new) * LOG2E);
+                            const float ec    = exp2f((score - m_new) * LOG2E);
+                            acc[bt][0] = fmaf(ec, vv0, acc[bt][0] * eo);
+                            acc[bt][1] = fmaf(ec, vv1, acc[bt][1] * eo);
+                            acc[bt][2] = fmaf(ec, vv2, acc[bt][2] * eo);
+                            acc[bt][3] = fmaf(ec, vv3, acc[bt][3] * eo);
+                            l_sum[bt]  = l_sum[bt] * eo + ec;
+                            m_max[bt]  = m_new;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    } else if (active) {
+        const int kv_h = (q_head_off + h) / qpkv_global;
+        const int l16 = lane & 15, hi_nib = lane >> 4;
+        for (int t = t_start; t < t_end; ++t) {
+            const int slot = is_global ? t : (t % kv_cap);
+            float kv0, kv1, kv2, kv3, vv0, vv1, vv2, vv3;
+            if constexpr (!USE_Q4) {
+                const size_t off = static_cast<size_t>(slot) * kv_stride + kv_h * HD;
+                kv0 = __half2float(k_f16[off + d0]); kv1 = __half2float(k_f16[off + d1]);
+                kv2 = __half2float(k_f16[off + d2]); kv3 = __half2float(k_f16[off + d3]);
+                vv0 = __half2float(v_f16[off + d0]); vv1 = __half2float(v_f16[off + d1]);
+                vv2 = __half2float(v_f16[off + d2]); vv3 = __half2float(v_f16[off + d3]);
+            } else {
+                const size_t gb = (static_cast<size_t>(slot) * n_kv + kv_h) * 4;
+                float kd[4], vd[4];
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint8_t kb = k_q4[(gb + g) * 16 + l16];
+                    const int kq = hi_nib ? (kb >> 4) : (kb & 0x0F);
+                    kd[g] = (static_cast<float>(kq) + __half2float(ko_q4[gb + g])) * __half2float(ks_q4[gb + g]);
+                    const uint8_t vb = v_q4[(gb + g) * 16 + l16];
+                    const int vq = hi_nib ? (vb >> 4) : (vb & 0x0F);
+                    vd[g] = (static_cast<float>(vq) + __half2float(vo_q4[gb + g])) * __half2float(vs_q4[gb + g]);
+                }
+                kv0 = kd[0]; kv1 = kd[1]; kv2 = kd[2]; kv3 = kd[3];
+                vv0 = vd[0]; vv1 = vd[1]; vv2 = vd[2]; vv3 = vd[3];
+            }
+#pragma unroll
+            for (int bt = 0; bt < B; ++bt) {
+                const int pq = pos_start + bt;
+                if (t <= pq && (is_global || (pq - t) < ModelConfig::kSlidingWindow)) {
+                    const float dot   = qr[bt][0]*kv0 + qr[bt][1]*kv1 + qr[bt][2]*kv2 + qr[bt][3]*kv3;
+                    const float score = warp_reduce_sum(dot);
+                    const float m_new = fmaxf(m_max[bt], score);
+                    const float eo    = exp2f((m_max[bt] - m_new) * LOG2E);
+                    const float ec    = exp2f((score - m_new) * LOG2E);
+                    acc[bt][0] = fmaf(ec, vv0, acc[bt][0] * eo);
+                    acc[bt][1] = fmaf(ec, vv1, acc[bt][1] * eo);
+                    acc[bt][2] = fmaf(ec, vv2, acc[bt][2] * eo);
+                    acc[bt][3] = fmaf(ec, vv3, acc[bt][3] * eo);
+                    l_sum[bt]  = l_sum[bt] * eo + ec;
+                    m_max[bt]  = m_new;
+                }
             }
         }
     }
 
+    if (active) {
 #pragma unroll
-    for (int bt = 0; bt < B; ++bt) {
-        const size_t sp_idx = (static_cast<size_t>(bt) * n_head_local + h) * n_splits + sp;
-        if (lane == 0) {
-            split_ml[sp_idx * 2 + 0] = m_max[bt];
-            split_ml[sp_idx * 2 + 1] = l_sum[bt];
+        for (int bt = 0; bt < B; ++bt) {
+            const size_t sp_idx = (static_cast<size_t>(bt) * n_head_local + h) * n_splits + sp;
+            if (lane == 0) {
+                split_ml[sp_idx * 2 + 0] = m_max[bt];
+                split_ml[sp_idx * 2 + 1] = l_sum[bt];
+            }
+            float * dst = split_o + sp_idx * HD;
+            dst[d0] = acc[bt][0]; dst[d1] = acc[bt][1];
+            dst[d2] = acc[bt][2]; dst[d3] = acc[bt][3];
         }
-        float * dst = split_o + sp_idx * HD;
-        dst[d0] = acc[bt][0]; dst[d1] = acc[bt][1];
-        dst[d2] = acc[bt][2]; dst[d3] = acc[bt][3];
     }
 }
 
@@ -881,6 +977,250 @@ __global__ void k_glimmer_prefill_wmma(const float * __restrict__ q,
                 const int qt = q_base + wmma_row(lane, l);
                 if (qt < n_q) {
                     const float inv_l = (s_l[qt] > 0.0f) ? (1.0f / s_l[qt]) : 0.0f;
+                    const size_t oidx = (static_cast<size_t>(bt0 + qt) * n_head_local + h) * HD + dcol;
+                    out[oidx] = (o_acc[qb][c][l] * inv_l) * sigmoid_f(gate[oidx]);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5b. GQA-Shared FP16 WMMA FlashAttention-2 Prefill (Step 8c: 4 Q heads share K/V tile)
+//     8 waves = 256 threads = 4 Q heads x 2 waves/head (64 dims per wave = 4 x 16x16 tiles).
+//     Loads each [16, 128] K/V tile ONCE (vectorized uint32 Q4 or f16x8 FP16) for 4*16*BQ Q*H pairs.
+// ============================================================================
+template <bool USE_Q4, int BQ>
+__global__ void k_glimmer_prefill_wmma_gqa(const float * __restrict__ q,
+                                           const float * __restrict__ gate,
+                                           const __half * __restrict__ k_f16, const __half * __restrict__ v_f16,
+                                           const uint8_t * __restrict__ k_q4, const __half * __restrict__ ks_q4, const __half * __restrict__ ko_q4,
+                                           const uint8_t * __restrict__ v_q4, const __half * __restrict__ vs_q4, const __half * __restrict__ vo_q4,
+                                           float * __restrict__ out,
+                                           int32_t n_head_local, int32_t q_head_off, int32_t n_kv, int32_t qpkv_global, int32_t kv_cap,
+                                           int32_t is_global, const StepParams * __restrict__ d_params,
+                                           int32_t batch) {
+    constexpr int   G     = 4;
+    constexpr int   HD    = 128;
+    constexpr int   QT    = 16 * BQ;
+    constexpr float SCALE = ModelConfig::kAttnScale;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    __shared__ _Float16 s_q[G][QT][HD + 8];
+    __shared__ _Float16 s_k[16][HD + 8];
+    __shared__ _Float16 s_v[16][HD + 8];
+    __shared__ float    s_sc[G][2][16][16];
+    __shared__ _Float16 s_p[G][16][16];
+    __shared__ float    s_m[G][QT];
+    __shared__ float    s_l[G][QT];
+    __shared__ float    s_eo[G][16];
+
+    const int tid  = threadIdx.x;    // 0..255
+    const int g    = tid >> 6;       // 0..3 (Q head index inside group)
+    const int wid  = (tid >> 5) & 1; // 0..1 (64 dims per wave)
+    const int lane = tid & 31;
+    const int ltid = tid & 63;       // 0..63 within head
+    const int r    = lane & 15;
+    [[maybe_unused]] const int kh = lane >> 4;
+
+    const int h0   = blockIdx.x * G;
+    const int h    = h0 + g;
+    const int kv_h = (q_head_off + h0) / qpkv_global;
+    const int bt0  = blockIdx.y * QT;
+    const int n_q  = min(QT, batch - bt0);
+
+    const size_t q_stride  = static_cast<size_t>(n_head_local) * HD;
+    const size_t kv_stride = static_cast<size_t>(n_kv) * HD;
+
+    for (int idx = ltid; idx < QT * HD; idx += 64) {
+        const int qt = idx >> 7;
+        const int d  = idx & 127;
+        s_q[g][qt][d] = (qt < n_q) ? static_cast<_Float16>(q[static_cast<size_t>(bt0 + qt) * q_stride + h * HD + d] * SCALE)
+                                   : static_cast<_Float16>(0.0f);
+    }
+    if (ltid < QT) {
+        s_m[g][ltid] = -1e30f;
+        s_l[g][ltid] = 0.0f;
+    }
+    __syncthreads();
+
+    f32x8_t o_acc[BQ][4];
+#pragma unroll
+    for (int qb = 0; qb < BQ; ++qb) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            o_acc[qb][c] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        }
+    }
+
+    const int d_wave     = wid * 64;
+    const int pos_q0     = d_params->pos_start + bt0;
+    const int max_kv_len = pos_q0 + n_q;
+    const int min_kv_pos = is_global ? 0 : max(0, pos_q0 - (ModelConfig::kSlidingWindow - 1));
+    const int t_begin    = (min_kv_pos / 16) * 16;
+
+    for (int t0 = t_begin; t0 < max_kv_len; t0 += 16) {
+        const int n_valid = min(16, max_kv_len - t0);
+        // All 256 threads cooperatively load and dequantize the [16, 128] K & V tiles ONCE for all 4 Q heads.
+        if constexpr (USE_Q4) {
+            const int grp_id = tid >> 2;    // 0..63 -> 16 tokens x 4 groups
+            const int kv     = grp_id >> 2; // 0..15
+            const int gr     = grp_id & 3;  // 0..3
+            const int sub    = tid & 3;     // 0..3 (4 bytes = 8 nibbles)
+            const int d_base = gr * 32 + sub * 4;
+            if (kv < n_valid && (t0 + kv) >= min_kv_pos) {
+                const int slot = is_global ? (t0 + kv) : ((t0 + kv) % kv_cap);
+                const size_t gidx = (static_cast<size_t>(slot) * n_kv + kv_h) * 4 + gr;
+                const float ks = __half2float(ks_q4[gidx]);
+                const float ko = __half2float(ko_q4[gidx]);
+                const uint32_t kword = *reinterpret_cast<const uint32_t *>(&k_q4[gidx * 16 + sub * 4]);
+                const float vs = __half2float(vs_q4[gidx]);
+                const float vo = __half2float(vo_q4[gidx]);
+                const uint32_t vword = *reinterpret_cast<const uint32_t *>(&v_q4[gidx * 16 + sub * 4]);
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t kb = (kword >> (b * 8)) & 0xFFu;
+                    s_k[kv][d_base + b]      = static_cast<_Float16>((static_cast<float>(kb & 0x0Fu) + ko) * ks);
+                    s_k[kv][d_base + 16 + b] = static_cast<_Float16>((static_cast<float>(kb >> 4)    + ko) * ks);
+                    const uint32_t vb = (vword >> (b * 8)) & 0xFFu;
+                    s_v[kv][d_base + b]      = static_cast<_Float16>((static_cast<float>(vb & 0x0Fu) + vo) * vs);
+                    s_v[kv][d_base + 16 + b] = static_cast<_Float16>((static_cast<float>(vb >> 4)    + vo) * vs);
+                }
+            } else {
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    s_k[kv][d_base + b]      = static_cast<_Float16>(0.0f);
+                    s_k[kv][d_base + 16 + b] = static_cast<_Float16>(0.0f);
+                    s_v[kv][d_base + b]      = static_cast<_Float16>(0.0f);
+                    s_v[kv][d_base + 16 + b] = static_cast<_Float16>(0.0f);
+                }
+            }
+        } else {
+            const int kv     = tid >> 4; // 0..15
+            const int j      = tid & 15; // 0..15 -> 8 dims
+            const int d_base = j * 8;
+            if (kv < n_valid && (t0 + kv) >= min_kv_pos) {
+                const int slot = is_global ? (t0 + kv) : ((t0 + kv) % kv_cap);
+                const size_t off = static_cast<size_t>(slot) * kv_stride + kv_h * HD + d_base;
+                *reinterpret_cast<uint4 *>(&s_k[kv][d_base]) = *reinterpret_cast<const uint4 *>(k_f16 + off);
+                *reinterpret_cast<uint4 *>(&s_v[kv][d_base]) = *reinterpret_cast<const uint4 *>(v_f16 + off);
+            } else {
+                const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4 *>(&s_k[kv][d_base]) = zero;
+                *reinterpret_cast<uint4 *>(&s_v[kv][d_base]) = zero;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int qb = 0; qb < BQ; ++qb) {
+            const int q_base  = qb * 16;
+            const int n_q_sub = min(16, max(0, n_q - q_base));
+            if (n_q_sub <= 0 || t0 >= pos_q0 + q_base + n_q_sub) continue;
+
+            // S = K[16 kv x 16 d] @ Q[16 q x 16 d]^T -> D[row = kv, col = q_tok]
+            f32x8_t sc = { 0, 0, 0, 0, 0, 0, 0, 0 };
+#pragma unroll
+            for (int di = 0; di < 4; ++di) {
+                const int d0 = d_wave + di * 16;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                const f16x8_t ka   = *reinterpret_cast<const f16x8_t *>(&s_k[r][d0 + kh * 8]);
+                const f16x8_t qb_v = *reinterpret_cast<const f16x8_t *>(&s_q[g][q_base + r][d0 + kh * 8]);
+#else
+                const f16x16_t ka   = *reinterpret_cast<const f16x16_t *>(&s_k[r][d0]);
+                const f16x16_t qb_v = *reinterpret_cast<const f16x16_t *>(&s_q[g][q_base + r][d0]);
+#endif
+                sc = wmma_f16_16x16x16(ka, qb_v, sc);
+            }
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                s_sc[g][wid][wmma_row(lane, l)][r] = sc[l];
+            }
+            __syncthreads();
+
+            // Online softmax: 4 heads x 16 queries = 64 threads in parallel
+            if (wid == 0 && lane < 16) {
+                const int qt = lane;
+                if (qt < n_q_sub) {
+                    const int pq = pos_q0 + q_base + qt;
+                    float m_tile = -1e30f;
+                    float vals[16];
+#pragma unroll
+                    for (int kv = 0; kv < 16; ++kv) {
+                        const int pk = t0 + kv;
+                        const bool ok = (kv < n_valid) && (pk <= pq) && (is_global || (pq - pk) < ModelConfig::kSlidingWindow);
+                        if (ok) {
+                            const float v = s_sc[g][0][kv][qt] + s_sc[g][1][kv][qt];
+                            vals[kv] = v;
+                            m_tile = fmaxf(m_tile, v);
+                        } else {
+                            vals[kv] = -1e30f;
+                        }
+                    }
+                    const float m_old = s_m[g][q_base + qt];
+                    const float m_new = fmaxf(m_old, m_tile);
+                    const float eo    = (m_old > -1e29f) ? exp2f((m_old - m_new) * LOG2E) : 0.0f;
+                    float ls = s_l[g][q_base + qt] * eo;
+#pragma unroll
+                    for (int kv = 0; kv < 16; ++kv) {
+                        const float p = (vals[kv] > -1e29f) ? exp2f((vals[kv] - m_new) * LOG2E) : 0.0f;
+                        s_p[g][qt][kv] = static_cast<_Float16>(p);
+                        ls += p;
+                    }
+                    s_eo[g][qt]          = eo;
+                    s_m[g][q_base + qt]  = m_new;
+                    s_l[g][q_base + qt]  = ls;
+                } else {
+                    s_eo[g][qt] = 1.0f;
+#pragma unroll
+                    for (int kv = 0; kv < 16; ++kv) s_p[g][qt][kv] = static_cast<_Float16>(0.0f);
+                }
+            }
+            __syncthreads();
+
+            // Rescale o_acc by eo and accumulate O += P[16 q x 16 kv] @ V[16 kv x 16 d]
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) o_acc[qb][c][l] *= s_eo[g][wmma_row(lane, l)];
+            }
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            const f16x8_t pa = *reinterpret_cast<const f16x8_t *>(&s_p[g][r][kh * 8]);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                f16x8_t vb;
+                const int dcol = d_wave + c * 16 + r;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vb[i] = s_v[kh * 8 + i][dcol];
+                o_acc[qb][c] = wmma_f16_16x16x16(pa, vb, o_acc[qb][c]);
+            }
+#else
+            const f16x16_t pa = *reinterpret_cast<const f16x16_t *>(&s_p[g][r][0]);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                f16x16_t vb;
+                const int dcol = d_wave + c * 16 + r;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) vb[i] = s_v[i][dcol];
+                o_acc[qb][c] = wmma_f16_16x16x16(pa, vb, o_acc[qb][c]);
+            }
+#endif
+            __syncthreads();
+        }
+    }
+
+    // Write gated normalized output: (o_acc / l) * sigmoid(gate)
+#pragma unroll
+    for (int qb = 0; qb < BQ; ++qb) {
+        const int q_base = qb * 16;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int dcol = d_wave + c * 16 + r;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int qt = q_base + wmma_row(lane, l);
+                if (qt < n_q) {
+                    const float inv_l = (s_l[g][qt] > 0.0f) ? (1.0f / s_l[g][qt]) : 0.0f;
                     const size_t oidx = (static_cast<size_t>(bt0 + qt) * n_head_local + h) * HD + dcol;
                     out[oidx] = (o_acc[qb][c][l] * inv_l) * sigmoid_f(gate[oidx]);
                 }
@@ -1145,12 +1485,54 @@ void launch_glimmer_attn_prefill_gated(const float * q, const float * gate,
                                        int32_t n_head_local, int32_t q_head_off, int32_t n_kv, int32_t qpkv_global, int32_t kv_cap,
                                        int32_t is_global, KvCacheMode kv_mode,
                                        const StepParams * d_params, int32_t batch, hipStream_t stream) {
+    static const bool env_gqa = []() {
+        const char * s = std::getenv("MUSE_PREFILL_GQA");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
     static const int env_qtile = []() {
         const char * s = std::getenv("MUSE_PREFILL_QTILE");
         if (!s || !*s) return 0;
         int v = std::atoi(s);
         return (v == 16 || v == 32 || v == 64) ? v : 0;
     }();
+    const bool use_q4 = (is_global && kv_mode == KvCacheMode::FQ4);
+    const bool can_gqa = env_gqa && (env_qtile != 64) &&
+                         (n_head_local > 0) && ((n_head_local & 3) == 0) &&
+                         ((qpkv_global & 3) == 0) && (((q_head_off % qpkv_global) & 3) == 0);
+    if (can_gqa) {
+        int bq = (batch >= 32) ? 2 : 1;
+        if (env_qtile == 16) bq = 1;
+        else if (env_qtile == 32) bq = 2;
+        const int qt = 16 * bq;
+        dim3 grid(n_head_local >> 2, (batch + qt - 1) / qt);
+        if (!use_q4) {
+            if (bq == 2) {
+                k_glimmer_prefill_wmma_gqa<false, 2><<<grid, 256, 0, stream>>>(
+                    q, gate, k_cache_f16, v_cache_f16,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    out, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, d_params, batch);
+            } else {
+                k_glimmer_prefill_wmma_gqa<false, 1><<<grid, 256, 0, stream>>>(
+                    q, gate, k_cache_f16, v_cache_f16,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    out, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, d_params, batch);
+            }
+        } else {
+            if (bq == 2) {
+                k_glimmer_prefill_wmma_gqa<true, 2><<<grid, 256, 0, stream>>>(
+                    q, gate, nullptr, nullptr,
+                    k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4,
+                    out, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, d_params, batch);
+            } else {
+                k_glimmer_prefill_wmma_gqa<true, 1><<<grid, 256, 0, stream>>>(
+                    q, gate, nullptr, nullptr,
+                    k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4,
+                    out, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, d_params, batch);
+            }
+        }
+        return;
+    }
+
     int bq = 1;
     if (is_global) {
         bq = (batch >= 32) ? 2 : 1;
@@ -1161,7 +1543,6 @@ void launch_glimmer_attn_prefill_gated(const float * q, const float * gate,
 
     const int qt = 16 * bq;
     dim3 grid(n_head_local, (batch + qt - 1) / qt);
-    const bool use_q4 = (is_global && kv_mode == KvCacheMode::FQ4);
     if (!use_q4) {
         if (bq == 4) {
             k_glimmer_prefill_wmma<false, 4><<<grid, 128, 0, stream>>>(

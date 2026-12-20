@@ -11,16 +11,19 @@ Usage:
   python3 bench/compare_glimmer.py --label "llama.cpp Q6_K" --save results_q6k.json
 """
 import argparse
+import base64
 import glob
 import json
 import os
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import zlib
 
 SHORT_TASKS = [
     ("technical-prose",
@@ -172,6 +175,9 @@ def main():
     ap.add_argument("--pp-chars", type=int, default=20000)
     ap.add_argument("--gen-tokens", type=int, default=256)
     ap.add_argument("--skip-quality", action="store_true")
+    ap.add_argument("--deep-depths", default="", help="Comma-separated target depths for deep-context section (e.g. 8000,32000)")
+    ap.add_argument("--vision-check", action="store_true", help="Run a synthetic PNG image check")
+    ap.add_argument("--sampling-check", action="store_true", help="Run sampled-output factual checks at T=0.2,1.0,1.5")
     ap.add_argument("--save", default="")
     args = ap.parse_args()
 
@@ -273,6 +279,88 @@ def main():
             print(f"  [code:{name:15s}] {'PASS' if ok else 'FAIL'}")
         result["quality_pass"] = f"{q_pass}/{len(QUALITY_TESTS)}"
         result["code_pass"] = f"{c_pass}/{len(CODE_TASKS)}"
+
+    # 4. Optional deep-context section
+    if args.deep_depths:
+        deep_rows = []
+        unit = (
+            "Log entry {i}: Routine telemetry check across storage nodes completed without anomalies. "
+            "Thermal sensors and bus counters remain nominal under steady background traffic.\n"
+        )
+        for d_str in args.deep_depths.split(","):
+            if not d_str.strip():
+                continue
+            d_tok = int(d_str.strip())
+            secret = f"GLIMMER-{d_tok}-7429"
+            target_chars = int(d_tok * 4.2)
+            chunks, tot, idx = [], 0, 0
+            while tot < target_chars:
+                s = unit.format(i=idx)
+                chunks.append(s)
+                tot += len(s)
+                idx += 1
+            chunks.insert(len(chunks) // 2, f"CRITICAL ARCHIVE CODE: The secret vault passcode is {secret}.\n")
+            hs = "".join(chunks)
+            c, r, tim, usg, dt = chat_req(
+                args.base_url, api_key,
+                [{"role": "user", "content": f"What is the exact CRITICAL ARCHIVE CODE secret vault passcode in this log? Reply with the code first, then explain why telemetry monitoring matters in 100 words.\n\n{hs}"}],
+                max_tokens=256, temp=0.0, effort="low"
+            )
+            pp_n_d = tim.get("prompt_n", usg.get("prompt_tokens", 0))
+            pp_ms_d = tim.get("prompt_ms", dt)
+            pp_tps_d = (pp_n_d * 1000.0 / pp_ms_d) if pp_ms_d > 0 else 0.0
+            gn_d = tim.get("predicted_n", usg.get("completion_tokens", 0))
+            gms_d = tim.get("predicted_ms", 0.0)
+            tg_d = (gn_d * 1000.0 / gms_d) if gms_d > 0 else 0.0
+            vs_n_d = tim.get("verify_steps", 0) or 0
+            vs_d = (vs_n_d * 1000.0 / gms_d) if (vs_n_d > 0 and gms_d > 0) else 0.0
+            ok_d = secret in (c or "")
+            deep_rows.append({"target": d_tok, "pp_n": pp_n_d, "pp_tps": pp_tps_d, "tg": tg_d, "vsteps": vs_d, "needle": ok_d})
+            print(f"  [deep:{d_tok:6d}] pp_n={pp_n_d} pp={pp_tps_d:5.1f} t/s | tg={tg_d:5.2f} t/s | vs={vs_d:5.2f}/s | needle={'PASS' if ok_d else 'FAIL'}")
+        result["deep"] = deep_rows
+
+    # 5. Optional vision check (solid red 64x64 PNG generated via stdlib)
+    if args.vision_check:
+        def make_solid_png(w: int, h: int, rgb: tuple) -> bytes:
+            raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+            def chunk(tag: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        b64 = base64.b64encode(make_solid_png(64, 64, (230, 20, 20))).decode()
+        url = f"data:image/png;base64,{b64}"
+        c, r, tim, usg, dt = chat_req(
+            args.base_url, api_key,
+            [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}},
+                {"type": "text", "text": "What single dominant color is this image? Answer in one word."}
+            ]}],
+            max_tokens=128, temp=0.0, effort="low"
+        )
+        ok_v = "red" in (c or "").lower()
+        result["vision"] = {"pass": ok_v, "reply": (c or "")[:120], "ms": dt}
+        print(f"  [vision       ] {'PASS' if ok_v else 'FAIL'} | {dt:.0f} ms | {(c or '').strip()[:60]!r}")
+
+    # 6. Optional sampled-output factual check
+    if args.sampling_check:
+        sample_prompts = [
+            ("What is the capital of France? Answer in one word.", "paris"),
+            ("What is 12 * 12? Answer with the number only.", "144"),
+            ("What is the chemical symbol for gold? Answer with the symbol only.", "au"),
+            ("What planet is closest to the Sun? Answer in one word.", "mercury"),
+            ("What is the capital of Japan? Answer in one word.", "tokyo"),
+        ]
+        samp_res = {}
+        for t in (0.2, 1.0, 1.5):
+            ok_s = 0
+            for pr, nd in sample_prompts:
+                c, _, _, _, _ = chat_req(args.base_url, api_key, [{"role": "user", "content": pr}], max_tokens=128, temp=t, effort="low")
+                if nd in (c or "").lower():
+                    ok_s += 1
+            samp_res[f"T={t}"] = f"{ok_s}/{len(sample_prompts)}"
+            print(f"  [sample T={t:.1f}] {ok_s}/{len(sample_prompts)}")
+        result["sampling"] = samp_res
 
     peak = mon.stop()
     result["peak_vram"] = peak

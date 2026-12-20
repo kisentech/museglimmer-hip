@@ -214,7 +214,33 @@ bool load_runtime_meta(const std::string & model_dir, RuntimeMeta & meta, std::s
     const Json * tc = root.find("text_config");
     if (!tc || !tc->is_object()) tc = &root;
 
+    auto check_const = [&](const char * key, int64_t expected) -> bool {
+        if (auto * j = tc->find(key); j && j->is_number()) {
+            const int64_t got = j->as_int(-1);
+            if (got != expected) {
+                err = std::string("config.json mismatch for ") + key +
+                      ": got " + std::to_string(got) + ", expected " + std::to_string(expected);
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!check_const("num_hidden_layers", ModelConfig::kNumLayers) ||
+        !check_const("hidden_size", ModelConfig::kHiddenSize) ||
+        !check_const("intermediate_size", ModelConfig::kIntermediateSize) ||
+        !check_const("num_attention_heads", ModelConfig::kNumAttnHeads) ||
+        !check_const("num_key_value_heads", ModelConfig::kNumKvHeads) ||
+        !check_const("head_dim", ModelConfig::kHeadDim) ||
+        !check_const("vocab_size", ModelConfig::kVocabSize) ||
+        !check_const("sliding_window", ModelConfig::kSlidingWindow)) {
+        return false;
+    }
+
     if (auto * j = tc->find("rms_norm_eps")) meta.rms_eps = static_cast<float>(j->as_number(meta.rms_eps));
+    if (auto * j = tc->find("post_norm_eps")) meta.post_norm_eps = static_cast<float>(j->as_number(meta.post_norm_eps));
+    if (auto * rp = tc->find("rope_parameters"); rp && rp->is_object()) {
+        if (auto * rt = rp->find("rope_theta")) meta.rope_theta_local = static_cast<float>(rt->as_number(meta.rope_theta_local));
+    }
     if (auto * j = tc->find("final_logit_softcapping")) meta.logit_softcap = static_cast<float>(j->as_number(meta.logit_softcap));
     if (auto * j = tc->find("qk_scale_factor")) meta.qk_scale_fac = static_cast<float>(j->as_number(1.0));
     if (auto * j = tc->find("output_multiplier")) {

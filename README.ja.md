@@ -14,28 +14,32 @@
 - **BIA-TP（帯域比に応じた非対称テンソル並列）**:
   - メモリ帯域比に合わせて計算・重みを分割（`FFN 12544:7424`、`Q 20:12`、`vocab 126976:75072`、`DFlash-2 KV 5:3`）。K/V ヘッドは両カードに複製保持し、カード間の KV 同期を排除。
   - PCIe P2P 不要のホストステージング Coherent AllReduce を使用。
-- **FQ4 グローバル KV キャッシュ（最大 1M コンテキスト）**:
+- **FQ4 グローバル KV キャッシュ（最大 1M コンテキスト）& GQA 共有 HIP カーネル**:
   - グローバル KV キャッシュは `fq4`（group size 32、4.06 KiB/tok、ローカル SWA-2048 は FP16 維持）または `f16`（13.0 KiB/tok）を選択可能。
-  - Split-KV デコードバケット（`SPLIT_BUCKETS`、既定 `16,64,256`）および HIP Graph に対応。
+  - **Prefill（GQA 共有 WMMA）**: 1 CTA あたり 4 Q ヘッドで `[16, 128]` LDS K/V タイルを共有し、`uint32` Q4 / `uint4` FP16 ベクトルロードを実行（42k 深度でグローバル Attention 約 2.6 倍高速化）。
+  - **Decode（CTA 内共有 Split-KV）**: 1 CTA あたり 4 Q ヘッドで 8 トークン単位の LDS K/V バッチを共有（`uint32` Q4 ベクトルロード）し、深度別バケット（`SPLIT_BUCKETS`、既定 `16,64,256`）を HIP Graph 化。
 - **OpenAI 互換 HTTP/SSE サーバ & 信頼性設計**:
-  - エンドポイント: `/health`、`/v1/models`、`/v1/chat/completions`（SSE ストリーミング、tool calls、マルチモーダル画像、thinking/reasoning effort 対応）。
-  - **リクエスト経路の非同期コピーからページング可能メモリを排除**: `save_state`、`restore_state`、画像埋め込みスプライス、`VisionEncoder::encode_image_rgb` はすべてデバイス別ピン留めリングバッファ（`PinnedStager`）経由で転送し、`main()` で `PR_SET_THP_DISABLE` を設定。
+  - エンドポイント: `/health`、`/v1/models`、`/v1/chat/completions`（SSE ストリーミング、tool calls、マルチモーダル画像、thinking/reasoning effort、`stream_options.include_usage` 対応）。
+  - **リクエスト経路の非同期コピーからページング可能メモリを排除**: `save_state`、`restore_state`、画像埋め込みスプライス、`VisionEncoder::encode_image_rgb` はすべてデバイス別ピン留めリングバッファ（`PinnedStager`）経由で転送し、`main()` で `PR_SET_THP_DISABLE` を設定。リクエスト経路の HIP エラーは `handle_chat` の `try/catch` で安全に捕捉。
   - **上限付き AllReduce / broadcast スピン**: `wall_clock64()` による 10 秒上限と `ar_error` 短絡で、バスハングの代わりに終了コード 3 で抜け、`supervise.sh` により復旧可能。
   - **認証・入力検証**: ボディ読み込み前にヘッダと `Authorization` を検証し、非ループバックバインド時に `api.key` が無ければフェイルクローズ。呼び出し側テキストの特殊トークン偽造を無害化。
-  - **プレフィックスキャッシュ**: ホスト RAM 上で 4 GiB 上限（新規確保前に LRU 退避）。トークン ID 列と 128-bit 画像ハッシュの両方を追跡。
+  - **プレフィックスキャッシュ**: ホスト RAM 上で既定 **16 GiB / 32 スロット**（`CACHE_RAM_MB` / `CACHE_SLOTS` で調整可能）。同一会話の古い中間スナップショットを優先退避するスマート LRU を採用し、トークン ID 列と 128-bit 画像ハッシュの両方を追跡。
 
 ## 実測ベンチマーク（`CTX=1048576`, `kv=fq4`, DFlash-2 B=4 graph）
 
-計測環境: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16)、`bench/compare_glimmer.py` による実測。
+計測環境: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16) / ROCm 10.2.0、3 回の fresh load で検証（`bench/compare_glimmer.py`, `bench/depth_tg.py`）。
 
 | 項目 | `museglimmer-hip` (DFlash-2, `fq4`, 1M ctx) | `llama.cpp` INT4-Q4_K (no draft) |
 |---|---:|---:|
-| Cold Prefill（約 4.7k トークン） | **596.1 tok/s** | 560.6 tok/s |
-| Short Decode, `temp=0`（prose / coding / fiction） | **56.9 / 74.5 / 45.3 tok/s**（平均 **58.9**） | 30.8 / 30.8 / 30.8 tok/s（平均 30.8） |
-| ドラフト採択率, `temp=0`（prose / coding / fiction） | 48.1% / 73.3% / 31.2% | — |
-| Short Decode, `temp=1.0`（prose / coding / fiction） | **51.5 / 71.0 / 42.1 tok/s**（平均 **54.9**） | — |
-| 品質 / コーディング検証（`temp=0`） | 品質 **3/3**、コード **3/3** | 品質 3/3、コード 3/3 |
-| ピーク VRAM（short bench, RX 7800 XT / RX 9060 XT） | **14,462 / 11,532 MiB**（空き 1,906 / 4,772 MiB） | 8,878 / 8,680 MiB |
+| Cold Prefill（約 4.7k トークン） | **660.1–664.1 tok/s** | 560.6 tok/s |
+| 深度別 Prefill（21.5k / 43.4k / 122–130k トークン） | **600 / 541–554 / 388–399 tok/s** | — |
+| Short Decode, `temp=0`（prose / coding / fiction） | **51.9 / 70.0 / 44.2 tok/s**（平均 **55.4**、23.3 vsteps/s） | 30.8 / 30.8 / 30.8 tok/s（平均 30.8） |
+| Short Decode, `temp=1.0`（prose / coding / fiction） | **51.5 / 71.2 / 44.2 tok/s**（平均 **55.6**、22.9 vsteps/s） | — |
+| 深度別 Decode ステップ時間（5.5k / 43k / 130k トークン） | **53.6 / 63.9 / 92.0 ms/step** | — |
+| Needle 検索（8k & 43k 5/50/95%、130k 50%） | **PASS** | — |
+| 品質 / コーディング / Vision 検証（`temp=0`） | 品質 **3/3**、コード **3/3**、Vision **PASS**（855 ms） | 品質 3/3、コード 3/3 |
+| トークナイザ照合（`bench/tokenizer_check.py`） | **0 / 12,509** 行不一致（170,128 トークン完全一致） | — |
+| ピーク VRAM（Vision 込, RX 7800 XT / RX 9060 XT） | **14,550 / 13,431 MiB**（空き 1,818 / 2,873 MiB） | 8,878 / 8,680 MiB |
 
 DFlash-2 および ViT-G/14 Vision 有効時のフルロード所要時間は約 7.85 秒です。
 
@@ -74,6 +78,8 @@ export DFLASH_DIR=/path/to/Muse-Glimmer-1.5-30B-INT4-assistant  # 空で無効�
 | `HOST` / `PORT` | `0.0.0.0` / `8080` | バインドアドレスとポート |
 | `API_KEY_FILE` | `./api.key` | Bearer トークンファイル（非ループバック時は必須、`ALLOW_NO_AUTH=1` で回避可） |
 | `ALLOW_NO_AUTH` | `0` | `1` で API キー無しでも非ループバックバインドを許可 |
+| `CACHE_RAM_MB` | `16384` | ホスト RAM プレフィックスキャッシュ上限 MiB（`0` で無効化） |
+| `CACHE_SLOTS` | `32` | プレフィックスキャッシュ最大スロット数 |
 | `SPLIT_BUCKETS` | `16,64,256` | Split-KV デコードバケット（`<32k`, `<128k`, `>=128k`） |
 | `LOG_CACHE_MISS` | `0` | `1` でプレフィックスキャッシュミス時のスニペットを記録 |
 

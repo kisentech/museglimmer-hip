@@ -161,11 +161,8 @@ __global__ void k_vit_gemm_f16_wmma(const __half * __restrict__ a_f16,
 #pragma unroll
             for (int j = 0; j < 2; ++j)
                 acc[i][j] = wmma_f16_16x16x16(bf[j], af[i], acc[i][j]);
-        // Wait: double-check operand order!
-        // In wmma_f16_16x16x16(A_frag, B_frag, C_frag):
-        //   out[r_c][col_c] = sum_k A[r_c][k] * B[col_c][k], where col_c = lane & 15, r_c = wmma_row(lane, l).
-        // Passing (bf[j], af[i]) computes C[n][m] with col=m (r), row=n (wmma_row)!
-        // Let's write out[m][n] cleanly below matching that exact mapping!
+        // wmma_f16_16x16x16(bf[j], af[i], acc[i][j]) computes C[n][m] with col=m (r), row=n (wmma_row).
+        // Output store below transposes back to row-major out[m][n].
         __syncthreads();
     }
 

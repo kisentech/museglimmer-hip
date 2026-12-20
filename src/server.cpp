@@ -302,11 +302,40 @@ struct PrefixCache {
         EngineStateSnapshot snap;
         uint64_t            last_used = 0;
     };
-    static constexpr size_t kMaxBytes = 4ull * 1024 * 1024 * 1024;
-    static constexpr size_t kMaxSlots = 8;
+    size_t max_bytes = 16ull * 1024 * 1024 * 1024;
+    size_t max_slots = 32;
 
     std::vector<Slot> slots;
     uint64_t          req_seq = 0;
+
+    static bool imgs_equal(const std::vector<ImageMark> & a, const std::vector<ImageMark> & b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].token_offset != b[i].token_offset || a[i].n_tokens != b[i].n_tokens || a[i].hash != b[i].hash) return false;
+        }
+        return true;
+    }
+
+    static bool is_strict_prefix(const std::vector<int32_t> &   a_toks,
+                                 const std::vector<ImageMark> & a_imgs,
+                                 const std::vector<int32_t> &   b_toks,
+                                 const std::vector<ImageMark> & b_imgs) {
+        if (a_toks.size() >= b_toks.size()) return false;
+        if (std::memcmp(a_toks.data(), b_toks.data(), a_toks.size() * sizeof(int32_t)) != 0) return false;
+        if (a_imgs.size() > b_imgs.size()) return false;
+        for (size_t i = 0; i < a_imgs.size(); ++i) {
+            if (a_imgs[i].token_offset != b_imgs[i].token_offset ||
+                a_imgs[i].n_tokens != b_imgs[i].n_tokens ||
+                a_imgs[i].hash != b_imgs[i].hash) {
+                return false;
+            }
+        }
+        if (b_imgs.size() > a_imgs.size()) {
+            const int32_t next_off = b_imgs[a_imgs.size()].token_offset;
+            if (static_cast<size_t>(next_off) < a_toks.size()) return false;
+        }
+        return true;
+    }
 
     static size_t safe_lcp(const std::vector<int32_t> &   cached,
                            const std::vector<ImageMark> & cached_imgs,
@@ -316,16 +345,10 @@ struct PrefixCache {
     }
 
     void save_checkpoint(Engine & engine, uint64_t seq) {
+        if (max_bytes == 0 || max_slots == 0) return;
         const auto & toks = engine.cached_tokens();
         const auto & imgs = engine.cached_images();
         if (toks.size() < 64) return;
-        auto imgs_equal = [](const std::vector<ImageMark> & a, const std::vector<ImageMark> & b) {
-            if (a.size() != b.size()) return false;
-            for (size_t i = 0; i < a.size(); ++i) {
-                if (a[i].token_offset != b[i].token_offset || a[i].n_tokens != b[i].n_tokens || a[i].hash != b[i].hash) return false;
-            }
-            return true;
-        };
         for (auto & s : slots) {
             if (s.snap.tokens.size() == toks.size() &&
                 std::memcmp(s.snap.tokens.data(), toks.data(), toks.size() * sizeof(int32_t)) == 0 &&
@@ -335,18 +358,38 @@ struct PrefixCache {
             }
         }
         const size_t est_bytes = engine.estimate_state_bytes();
-        if (est_bytes == 0 || est_bytes > kMaxBytes) return;
+        if (est_bytes == 0 || est_bytes > max_bytes) return;
 
         auto total_bytes = [&]() {
             size_t sum = 0;
             for (const auto & s : slots) sum += s.snap.ram_bytes();
             return sum;
         };
-        // Evict LRU slots BEFORE allocating the new snapshot to avoid a 2x transient RAM spike.
-        while (!slots.empty() && (slots.size() >= kMaxSlots || total_bytes() + est_bytes > kMaxBytes)) {
-            auto victim = std::min_element(slots.begin(), slots.end(),
-                                           [](const Slot & a, const Slot & b) { return a.last_used < b.last_used; });
-            slots.erase(victim);
+        // Evict BEFORE allocating the new snapshot to avoid a 2x transient RAM spike.
+        // Prefer evicting the oldest superseded ancestor checkpoint (strict prefix of another live
+        // slot or the incoming checkpoint) before evicting active branch tips.
+        while (!slots.empty() && (slots.size() >= max_slots || total_bytes() + est_bytes > max_bytes)) {
+            int best_sup = -1;
+            for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
+                bool superseded = is_strict_prefix(slots[i].snap.tokens, slots[i].snap.images, toks, imgs);
+                for (int j = 0; !superseded && j < static_cast<int>(slots.size()); ++j) {
+                    if (i == j) continue;
+                    if (is_strict_prefix(slots[i].snap.tokens, slots[i].snap.images,
+                                         slots[j].snap.tokens, slots[j].snap.images)) {
+                        superseded = true;
+                    }
+                }
+                if (superseded && (best_sup < 0 || slots[i].last_used < slots[best_sup].last_used)) {
+                    best_sup = i;
+                }
+            }
+            if (best_sup >= 0) {
+                slots.erase(slots.begin() + best_sup);
+            } else {
+                auto victim = std::min_element(slots.begin(), slots.end(),
+                                               [](const Slot & a, const Slot & b) { return a.last_used < b.last_used; });
+                slots.erase(victim);
+            }
         }
 
         Slot cs;
@@ -1176,11 +1219,14 @@ bool run_http_server(Engine & engine, const Tokenizer & tok, const ServerConfig 
         std::perror("listen"); close(sfd); return false;
     }
 
-    std::printf("museglimmer-hip HTTP server listening on http://%s:%d (model=%s, ctx=%d)\n",
-                scfg.host.c_str(), scfg.port, scfg.model_name.c_str(), engine.max_ctx());
+    std::printf("museglimmer-hip HTTP server listening on http://%s:%d (model=%s, ctx=%d, cache_ram=%zu MiB, cache_slots=%zu)\n",
+                scfg.host.c_str(), scfg.port, scfg.model_name.c_str(), engine.max_ctx(),
+                scfg.cache_ram_mb, scfg.cache_max_slots);
     std::fflush(stdout);
 
     PrefixCache    pcache;
+    pcache.max_bytes = scfg.cache_ram_mb * 1024ull * 1024ull;
+    pcache.max_slots = scfg.cache_max_slots;
     ImageEmbdCache icache;
 
     while (true) {

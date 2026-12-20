@@ -8,6 +8,8 @@ HOST="${HOST:-0.0.0.0}"
 CTX="${CTX:-1048576}"
 KV="${KV:-fq4}"
 VISION="${VISION:-1}"
+CACHE_RAM_MB="${CACHE_RAM_MB:-16384}"
+CACHE_SLOTS="${CACHE_SLOTS:-32}"
 DFLASH_DIR="${DFLASH_DIR-./Muse-Glimmer-1.5-30B-INT4-assistant}"
 API_KEY_FILE="${API_KEY_FILE:-${DIR}/api.key}"
 ALLOW_NO_AUTH="${ALLOW_NO_AUTH:-0}"
@@ -69,6 +71,7 @@ setsid systemd-run --user --scope -p MemorySwapMax=0 \
     "$DIR/supervise.sh" "$LOG_FILE" \
     "$DIR/build/museglimmer-hip" --serve "$MODEL_DIR" \
     --host "$HOST" --port "$PORT" --ctx "$CTX" --kv "$KV" \
+    --cache-ram-mb "$CACHE_RAM_MB" --cache-slots "$CACHE_SLOTS" \
     "${EXTRA_ARGS[@]}" "$@" >>"$LOG_FILE" 2>&1 &
 echo $! > "$PID_FILE"
 

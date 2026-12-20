@@ -12,12 +12,14 @@
 namespace museglimmer {
 
 struct RuntimeMeta {
-    float rms_eps        = 1e-5f;
-    float qk_scale_fac   = 1.0f;
-    float logit_scale    = 1.0f;
-    float logit_softcap  = 20.0f;
-    bool  norm_plus_one  = true;  // Muse Glimmer HF checkpoints store weight = gamma - 1
-    bool  has_output_mul = false;
+    float rms_eps         = 1e-5f;
+    float post_norm_eps   = ModelConfig::kPostNormEps;
+    float rope_theta_local = ModelConfig::kRopeThetaLocal;
+    float qk_scale_fac    = 1.0f;
+    float logit_scale     = 1.0f;
+    float logit_softcap   = 20.0f;
+    bool  norm_plus_one   = true;  // Muse Glimmer HF checkpoints store weight = gamma - 1
+    bool  has_output_mul  = false;
 };
 
 struct LayerWeights {

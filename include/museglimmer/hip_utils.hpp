@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
 
 #define HIP_CHECK(call)                                                                          \
@@ -13,6 +14,18 @@
             std::fprintf(stderr, "HIP error %d (%s) at %s:%d: %s\n", static_cast<int>(err__),    \
                          hipGetErrorName(err__), __FILE__, __LINE__, hipGetErrorString(err__));  \
             std::exit(1);                                                                        \
+        }                                                                                        \
+    } while (0)
+
+#define HIP_CHECK_THROW(call)                                                                    \
+    do {                                                                                         \
+        hipError_t err__ = (call);                                                               \
+        if (err__ != hipSuccess) {                                                               \
+            char buf__[512];                                                                     \
+            std::snprintf(buf__, sizeof(buf__), "HIP error %d (%s) at %s:%d: %s",                \
+                          static_cast<int>(err__), hipGetErrorName(err__), __FILE__, __LINE__,   \
+                          hipGetErrorString(err__));                                             \
+            throw std::runtime_error(buf__);                                                     \
         }                                                                                        \
     } while (0)
 

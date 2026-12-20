@@ -401,12 +401,12 @@ bool Engine::save_state(EngineStateSnapshot & out) {
 
     // Ensure both GPUs have finished writing KV caches before copying out.
     for (int d = 0; d < 2; ++d) {
-        HIP_CHECK(hipSetDevice(d));
-        HIP_CHECK(hipStreamSynchronize(sc_[d].stream));
+        HIP_CHECK_THROW(hipSetDevice(d));
+        HIP_CHECK_THROW(hipStreamSynchronize(sc_[d].stream));
     }
 
     // Target K/V are replicated on both GPUs; copy once from GPU 0 via pinned stager.
-    HIP_CHECK(hipSetDevice(0));
+    HIP_CHECK_THROW(hipSetDevice(0));
     out.local_k.resize(ModelConfig::kNumLocalLayers * local_bytes_per_layer);
     out.local_v.resize(ModelConfig::kNumLocalLayers * local_bytes_per_layer);
     for (int i = 0; i < ModelConfig::kNumLocalLayers; ++i) {
@@ -453,7 +453,7 @@ bool Engine::save_state(EngineStateSnapshot & out) {
 
     if (dflash_enabled_) {
         for (int d = 0; d < 2; ++d) {
-            HIP_CHECK(hipSetDevice(d));
+            HIP_CHECK_THROW(hipSetDevice(d));
             const size_t dkv_bytes = df_local_rows * plan_.df_kv_heads[d] * ModelConfig::kHeadDim * sizeof(__half);
             out.df_k[d].resize(ModelConfig::kDflashNumLayers * dkv_bytes);
             out.df_v[d].resize(ModelConfig::kDflashNumLayers * dkv_bytes);
@@ -467,9 +467,9 @@ bool Engine::save_state(EngineStateSnapshot & out) {
     }
 
     for (int d = 0; d < 2; ++d) {
-        HIP_CHECK(hipSetDevice(d));
+        HIP_CHECK_THROW(hipSetDevice(d));
         sc_[d].stager.wait_all();
-        HIP_CHECK(hipStreamSynchronize(sc_[d].stream));
+        HIP_CHECK_THROW(hipStreamSynchronize(sc_[d].stream));
     }
     return true;
 }
@@ -519,7 +519,7 @@ bool Engine::restore_state(const EngineStateSnapshot & snap) {
     }
 
     auto upload_device = [&](int d) {
-        HIP_CHECK(hipSetDevice(d));
+        HIP_CHECK_THROW(hipSetDevice(d));
         auto & st = sc_[d].stager;
         auto   sm = sc_[d].stream;
         for (int i = 0; i < ModelConfig::kNumLocalLayers; ++i) {
@@ -554,13 +554,27 @@ bool Engine::restore_state(const EngineStateSnapshot & snap) {
             }
         }
         st.wait_all();
-        HIP_CHECK(hipStreamSynchronize(sm));
+        HIP_CHECK_THROW(hipStreamSynchronize(sm));
     };
 
     // Run both PCIe buses concurrently (GPU 0 Gen3 x4 and GPU 1 Gen4 x16).
-    std::thread t1(upload_device, 1);
-    upload_device(0);
+    std::exception_ptr ex1;
+    std::thread t1([&]() {
+        try {
+            upload_device(1);
+        } catch (...) {
+            ex1 = std::current_exception();
+        }
+    });
+    std::exception_ptr ex0;
+    try {
+        upload_device(0);
+    } catch (...) {
+        ex0 = std::current_exception();
+    }
     t1.join();
+    if (ex0) std::rethrow_exception(ex0);
+    if (ex1) std::rethrow_exception(ex1);
 
     cached_tokens_ = snap.tokens;
     cached_images_ = snap.images;
@@ -803,7 +817,7 @@ void Engine::build_forward(int dev, int32_t batch, bool compute_logits, bool use
                               s.d_params, seq_off, n_elems_H, s.stream);
         }
         seq_off++;
-        launch_post_rmsnorm_add(s.x_res, s.ar_sum, lw.attn_post_norm, H, ModelConfig::kPostNormEps, batch, s.stream);
+        launch_post_rmsnorm_add(s.x_res, s.ar_sum, lw.attn_post_norm, H, meta_.post_norm_eps, batch, s.stream);
         if (prof_prefill) HIP_CHECK(hipEventRecord(s.prof_ev[i].e_ar1, s.stream));
 
         // Pre-FFN RMSNorm + SwiGLU FFN -> AllReduce sum -> Post-RMSNorm(1e-8) + residual
@@ -819,7 +833,7 @@ void Engine::build_forward(int dev, int32_t batch, bool compute_logits, bool use
                               s.d_params, seq_off, n_elems_H, s.stream);
         }
         seq_off++;
-        launch_post_rmsnorm_add(s.x_res, s.ar_sum, lw.ffn_post_norm, H, ModelConfig::kPostNormEps, batch, s.stream);
+        launch_post_rmsnorm_add(s.x_res, s.ar_sum, lw.ffn_post_norm, H, meta_.post_norm_eps, batch, s.stream);
         if (prof_prefill) HIP_CHECK(hipEventRecord(s.prof_ev[i].e_ar2, s.stream));
     }
 

@@ -14,28 +14,32 @@ Designed for asymmetric dual-GPU consumer AMD hardware: **RX 7800 XT (`ROCm0`, `
 - **Bandwidth-Intensity-Aware Asymmetric Tensor Parallelism (BIA-TP)**:
   - Splits compute/weights proportional to memory bandwidth (`FFN 12544:7424`, `Q 20:12`, `vocab 126976:75072`, `DFlash-2 KV 5:3`) with replicated K/V heads to avoid KV synchronization across cards.
   - Uses host-staged coherent AllReduce across the asymmetric PCIe links (no P2P required).
-- **FQ4 global KV cache (up to 1M context)**:
+- **FQ4 global KV cache (up to 1M context) & GQA-shared HIP kernels**:
   - Global KV cache supports `fq4` (group size 32, 4.06 KiB/tok global; local SWA-2048 rings stay FP16) or `f16` (13.0 KiB/tok global).
-  - Configurable Split-KV decode buckets (`SPLIT_BUCKETS`, default `16,64,256`) and HIP Graph support.
+  - **Prefill (GQA-shared WMMA)**: 4 Q heads per CTA share one `[16, 128]` LDS K/V tile with vectorized `uint32` Q4 / `uint4` FP16 loads (~2.6× faster global attention at 42k).
+  - **Decode (CTA-shared Split-KV)**: 4 Q heads per CTA share an 8-token LDS K/V batch with vectorized `uint32` Q4 loads and depth-scaled buckets (`SPLIT_BUCKETS`, default `16,64,256`) captured as HIP Graphs.
 - **OpenAI-compatible HTTP/SSE server & engineering safeguards**:
-  - Endpoints: `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE, tool calls, multimodal images, thinking/reasoning effort).
-  - **No pageable memory in request-path async copies**: `save_state`, `restore_state`, image embedding splice, and `VisionEncoder::encode_image_rgb` stage through per-device pinned ring buffers (`PinnedStager`), and `main()` sets `PR_SET_THP_DISABLE`.
+  - Endpoints: `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE, tool calls, multimodal images, thinking/reasoning effort, `stream_options.include_usage`).
+  - **No pageable memory in request-path async copies**: `save_state`, `restore_state`, image embedding splice, and `VisionEncoder::encode_image_rgb` stage through per-device pinned ring buffers (`PinnedStager`), and `main()` sets `PR_SET_THP_DISABLE`. Request-path HIP failures throw into `handle_chat`'s `try/catch` instead of terminating the process.
   - **Bounded AllReduce / broadcast spins**: inter-GPU spins use `wall_clock64()` (10 s bound) with short-circuiting on `ar_error`, exiting with code 3 for `supervise.sh` rather than hanging the bus.
   - **Auth & validation**: headers are read and `Authorization` is checked before reading the body; off-loopback binding fails closed when `api.key` is missing; caller text is neutralized so it cannot forge special tokens.
-  - **Prefix cache & snapshots**: host RAM prefix cache is capped at 4 GiB (LRU evicted before allocating new snapshots) and tracks both token IDs and 128-bit image hashes.
+  - **Prefix cache & snapshots**: configurable host RAM prefix cache (default **16 GiB / 32 slots**, `CACHE_RAM_MB` / `CACHE_SLOTS`) with superseded-ancestor-first LRU eviction, tracking both token IDs and 128-bit image hashes.
 
 ## Benchmarks (`CTX=1048576`, `kv=fq4`, DFlash-2 B=4 graph)
 
-Hardware: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16). Measured with `bench/compare_glimmer.py`.
+Hardware: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16), ROCm 10.2.0. Measured across 3 fresh loads (`bench/compare_glimmer.py`, `bench/depth_tg.py`).
 
 | Metric | `museglimmer-hip` (DFlash-2, `fq4`, 1M ctx) | `llama.cpp` INT4-Q4_K (no draft) |
 |---|---:|---:|
-| Cold prefill (~4.7k tokens) | **596.1 tok/s** | 560.6 tok/s |
-| Short decode, `temp=0` (prose / coding / fiction) | **56.9 / 74.5 / 45.3 tok/s** (avg **58.9**) | 30.8 / 30.8 / 30.8 tok/s (avg 30.8) |
-| Draft acceptance, `temp=0` (prose / coding / fiction) | 48.1% / 73.3% / 31.2% | — |
-| Short decode, `temp=1.0` (prose / coding / fiction) | **51.5 / 71.0 / 42.1 tok/s** (avg **54.9**) | — |
-| Quality / coding checks (`temp=0`) | **3/3** quality, **3/3** code | 3/3 quality, 3/3 code |
-| Peak VRAM (short bench, RX 7800 XT / RX 9060 XT) | **14,462 / 11,532 MiB** (1,906 / 4,772 MiB free) | 8,878 / 8,680 MiB |
+| Cold prefill (~4.7k tokens) | **660.1–664.1 tok/s** | 560.6 tok/s |
+| Depth prefill (21.5k / 43.4k / 122–130k tokens) | **600 / 541–554 / 388–399 tok/s** | — |
+| Short decode, `temp=0` (prose / coding / fiction) | **51.9 / 70.0 / 44.2 tok/s** (avg **55.4**, 23.3 vsteps/s) | 30.8 / 30.8 / 30.8 tok/s (avg 30.8) |
+| Short decode, `temp=1.0` (prose / coding / fiction) | **51.5 / 71.2 / 44.2 tok/s** (avg **55.6**, 22.9 vsteps/s) | — |
+| Depth decode step time (5.5k / 43k / 130k tokens) | **53.6 / 63.9 / 92.0 ms/step** | — |
+| Needle retrieval (8k & 43k 5/50/95%, 130k 50%) | **PASS** | — |
+| Quality / coding / vision checks (`temp=0`) | **3/3** quality, **3/3** code, **PASS** vision (855 ms) | 3/3 quality, 3/3 code |
+| Tokenizer oracle (`bench/tokenizer_check.py`) | **0 / 12,509** line mismatches (170,128 tokens) | — |
+| Peak VRAM with vision (RX 7800 XT / RX 9060 XT) | **14,550 / 13,431 MiB** (1,818 / 2,873 MiB free) | 8,878 / 8,680 MiB |
 
 With DFlash-2 and ViT-G/14 vision enabled, full model load takes ~7.85 s.
 
@@ -74,6 +78,8 @@ For personal paths, you can create a local gitignored `start.local.sh` wrapper t
 | `HOST` / `PORT` | `0.0.0.0` / `8080` | Bind address and port |
 | `API_KEY_FILE` | `./api.key` | Bearer token file (required off-loopback unless `ALLOW_NO_AUTH=1`) |
 | `ALLOW_NO_AUTH` | `0` | Set `1` to allow non-loopback binding without an API key file |
+| `CACHE_RAM_MB` | `16384` | Host RAM prefix-cache cap in MiB (`0` disables) |
+| `CACHE_SLOTS` | `32` | Max prefix-cache snapshot slots |
 | `SPLIT_BUCKETS` | `16,64,256` | Split-KV decode buckets (`<32k`, `<128k`, `>=128k`) |
 | `LOG_CACHE_MISS` | `0` | Set `1` to log prompt snippets on prefix-cache misses |
 

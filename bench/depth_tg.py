@@ -97,13 +97,13 @@ def main():
             f"needle50={'PASS' if ok else 'FAIL'}"
         )
         if args.needle:
-            for pct in (0.05, 0.95):
+            for pct in (0.05, 0.50, 0.95):
                 sec = f"GLIMMER-{d}-{int(pct*100)}"
                 hs2 = make_haystack(d, pct, sec)
                 c2, _, _ = send_req(
                     args.base_url, api_key,
                     f"What is the exact CRITICAL ARCHIVE CODE secret vault passcode in this log? Reply with only the code.\n\n{hs2}",
-                    32,
+                    256,
                 )
                 print(f"  [needle {int(pct*100):2d}%] {'PASS' if sec in c2 else 'FAIL'} ({c2.strip()[:60]!r})")
 

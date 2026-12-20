@@ -66,6 +66,10 @@ int main(int argc, char ** argv) {
     std::string effort    = "xhigh";
     std::string host      = "0.0.0.0";
     int         port      = 8080;
+    size_t      cache_ram_mb    = 16384;
+    size_t      cache_max_slots = 32;
+    if (const char * v = std::getenv("CACHE_RAM_MB"); v && *v) cache_ram_mb = static_cast<size_t>(std::max(0L, std::atol(v)));
+    if (const char * v = std::getenv("CACHE_SLOTS"); v && *v)  cache_max_slots = static_cast<size_t>(std::max(0L, std::atol(v)));
     std::string key_file;
     std::string model_dir;
     std::string dflash_dir;
@@ -98,6 +102,8 @@ int main(int argc, char ** argv) {
         else if (a == "--top-k" && i + 1 < argc) top_k = std::stoi(argv[++i]);
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
+        else if (a == "--cache-ram-mb" && i + 1 < argc) cache_ram_mb = static_cast<size_t>(std::max(0L, std::atol(argv[++i])));
+        else if (a == "--cache-slots" && i + 1 < argc) cache_max_slots = static_cast<size_t>(std::max(0L, std::atol(argv[++i])));
         else if (a == "--api-key-file" && i + 1 < argc) key_file = argv[++i];
         else if (a == "--selftest-restore" && i + 1 < argc) selftest_restore = argv[++i];
         else if (a[0] != '-') model_dir = a;
@@ -176,8 +182,10 @@ int main(int argc, char ** argv) {
             return 0;
         }
         museglimmer::ServerConfig scfg;
-        scfg.host = host;
-        scfg.port = port;
+        scfg.host            = host;
+        scfg.port            = port;
+        scfg.cache_ram_mb    = cache_ram_mb;
+        scfg.cache_max_slots = cache_max_slots;
         if (!key_file.empty()) scfg.api_key = read_key_file(key_file);
         return museglimmer::run_http_server(engine, tok, scfg) ? 0 : 1;
     }

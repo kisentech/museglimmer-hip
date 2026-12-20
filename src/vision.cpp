@@ -424,36 +424,40 @@ bool VisionEncoder::load(const std::string & model_dir, int dev_id, int32_t max_
 
 void VisionEncoder::ensure_scratch(int32_t n_tok, int32_t n_out) {
     if (n_tok <= cap_tok_ && n_out <= cap_out_) return;
-    HIP_CHECK(hipSetDevice(dev_id_));
+    HIP_CHECK_THROW(hipSetDevice(dev_id_));
     auto f = [](auto *& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     f(x_buf_); f(x_alt_); f(norm_buf_); f(norm_f16_);
     f(q_buf_); f(k_buf_); f(v_buf_); f(attn_buf_); f(ffn_buf_);
     f(shuf_buf_); f(ad1_buf_); f(ad2_buf_); f(out_buf_);
     f(d_perm_); f(d_pos_w_); f(d_pos_h_); f(d_win_off_); f(d_win_end_);
+    cap_tok_ = 0;
+    cap_out_ = 0;
 
-    cap_tok_ = std::max(cap_tok_, n_tok);
-    cap_out_ = std::max(cap_out_, n_out);
+    const int32_t new_tok = n_tok;
+    const int32_t new_out = n_out;
     constexpr int D = VisionConfig::kHiddenSize;
     constexpr int F = VisionConfig::kFfnSize;
-    HIP_CHECK(hipMalloc(&x_buf_,     static_cast<size_t>(cap_tok_) * D * sizeof(float)));
-    HIP_CHECK(hipMalloc(&x_alt_,     static_cast<size_t>(cap_tok_) * D * sizeof(float)));
-    HIP_CHECK(hipMalloc(&norm_buf_,  static_cast<size_t>(cap_tok_) * D * sizeof(float)));
-    const size_t nf16 = std::max(static_cast<size_t>(cap_tok_) * F, static_cast<size_t>(cap_out_) * VisionConfig::kOutDim);
-    HIP_CHECK(hipMalloc(&norm_f16_,  nf16 * sizeof(__half)));
-    HIP_CHECK(hipMalloc(&q_buf_,     static_cast<size_t>(cap_tok_) * D * sizeof(float)));
-    HIP_CHECK(hipMalloc(&k_buf_,     static_cast<size_t>(cap_tok_) * D * sizeof(float)));
-    HIP_CHECK(hipMalloc(&v_buf_,     static_cast<size_t>(cap_tok_) * D * sizeof(float)));
-    HIP_CHECK(hipMalloc(&attn_buf_,  static_cast<size_t>(cap_tok_) * D * sizeof(float)));
-    HIP_CHECK(hipMalloc(&ffn_buf_,   static_cast<size_t>(cap_tok_) * F * sizeof(float)));
-    HIP_CHECK(hipMalloc(&shuf_buf_,  static_cast<size_t>(cap_out_) * VisionConfig::kOutDim * sizeof(float)));
-    HIP_CHECK(hipMalloc(&ad1_buf_,   static_cast<size_t>(cap_out_) * VisionConfig::kAdapterDim * sizeof(float)));
-    HIP_CHECK(hipMalloc(&ad2_buf_,   static_cast<size_t>(cap_out_) * VisionConfig::kAdapterDim * sizeof(float)));
-    HIP_CHECK(hipMalloc(&out_buf_,   static_cast<size_t>(cap_out_) * VisionConfig::kLlmDim * sizeof(float)));
-    HIP_CHECK(hipMalloc(&d_perm_,    static_cast<size_t>(cap_tok_) * sizeof(int32_t)));
-    HIP_CHECK(hipMalloc(&d_pos_w_,   static_cast<size_t>(cap_tok_) * sizeof(int32_t)));
-    HIP_CHECK(hipMalloc(&d_pos_h_,   static_cast<size_t>(cap_tok_) * sizeof(int32_t)));
-    HIP_CHECK(hipMalloc(&d_win_off_, static_cast<size_t>(cap_tok_) * sizeof(int32_t)));
-    HIP_CHECK(hipMalloc(&d_win_end_, static_cast<size_t>(cap_tok_) * sizeof(int32_t)));
+    HIP_CHECK_THROW(hipMalloc(&x_buf_,     static_cast<size_t>(new_tok) * D * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&x_alt_,     static_cast<size_t>(new_tok) * D * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&norm_buf_,  static_cast<size_t>(new_tok) * D * sizeof(float)));
+    const size_t nf16 = std::max(static_cast<size_t>(new_tok) * F, static_cast<size_t>(new_out) * VisionConfig::kOutDim);
+    HIP_CHECK_THROW(hipMalloc(&norm_f16_,  nf16 * sizeof(__half)));
+    HIP_CHECK_THROW(hipMalloc(&q_buf_,     static_cast<size_t>(new_tok) * D * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&k_buf_,     static_cast<size_t>(new_tok) * D * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&v_buf_,     static_cast<size_t>(new_tok) * D * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&attn_buf_,  static_cast<size_t>(new_tok) * D * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&ffn_buf_,   static_cast<size_t>(new_tok) * F * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&shuf_buf_,  static_cast<size_t>(new_out) * VisionConfig::kOutDim * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&ad1_buf_,   static_cast<size_t>(new_out) * VisionConfig::kAdapterDim * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&ad2_buf_,   static_cast<size_t>(new_out) * VisionConfig::kAdapterDim * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&out_buf_,   static_cast<size_t>(new_out) * VisionConfig::kLlmDim * sizeof(float)));
+    HIP_CHECK_THROW(hipMalloc(&d_perm_,    static_cast<size_t>(new_tok) * sizeof(int32_t)));
+    HIP_CHECK_THROW(hipMalloc(&d_pos_w_,   static_cast<size_t>(new_tok) * sizeof(int32_t)));
+    HIP_CHECK_THROW(hipMalloc(&d_pos_h_,   static_cast<size_t>(new_tok) * sizeof(int32_t)));
+    HIP_CHECK_THROW(hipMalloc(&d_win_off_, static_cast<size_t>(new_tok) * sizeof(int32_t)));
+    HIP_CHECK_THROW(hipMalloc(&d_win_end_, static_cast<size_t>(new_tok) * sizeof(int32_t)));
+    cap_tok_ = new_tok;
+    cap_out_ = new_out;
 }
 
 bool VisionEncoder::encode_image_rgb(const uint8_t * rgb, int w, int h,
@@ -556,7 +560,7 @@ bool VisionEncoder::encode_image_rgb(const uint8_t * rgb, int w, int h,
                     ds_perm.push_back((oy * DS + ry) * grid_w + (ox * DS + rx));
 
     // 4. Upload to GPU & execute 50 ViT layers + pixel shuffle + adapter + vision_projection
-    HIP_CHECK(hipSetDevice(dev_id_));
+    HIP_CHECK_THROW(hipSetDevice(dev_id_));
     ensure_scratch(n_tok, n_out);
 
     PinnedStager * stager = ext_stager_;
@@ -648,7 +652,7 @@ bool VisionEncoder::encode_image_rgb(const uint8_t * rgb, int w, int h,
     out_embd.resize(static_cast<size_t>(n_out) * VisionConfig::kLlmDim);
     stager->download(stream_, out_embd.data(), out_buf_, out_embd.size() * sizeof(float));
     stager->wait_all();
-    HIP_CHECK(hipStreamSynchronize(stream_));
+    HIP_CHECK_THROW(hipStreamSynchronize(stream_));
 
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[vision] %dx%d -> %dx%d (%d patches -> %d tok) encoded in %.1f ms\n",
