@@ -24,6 +24,19 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(hip REQUIRED)
 
+set(WEB_UI_HTML "${CMAKE_CURRENT_SOURCE_DIR}/web/index.html")
+set(WEB_UI_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/web_ui_html.hpp")
+add_custom_command(
+    OUTPUT "${WEB_UI_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DINPUT_FILE=${WEB_UI_HTML}"
+        "-DOUTPUT_FILE=${WEB_UI_HEADER}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web_ui.cmake"
+    DEPENDS "${WEB_UI_HTML}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web_ui.cmake"
+    COMMENT "Embedding web/index.html into ${WEB_UI_HEADER}"
+    VERBATIM
+)
+
 add_executable(museglimmer-hip
     src/main.cpp
     src/json.cpp
@@ -35,6 +48,7 @@ add_executable(museglimmer-hip
     src/pinned_copy.cpp
     src/engine.cpp
     src/server.cpp
+    "${WEB_UI_HEADER}"
     src/kernels/probe.hip
     src/kernels/fq4_gemm.hip
     src/kernels/glimmer_ops.hip
@@ -44,6 +58,7 @@ add_executable(museglimmer-hip
 
 target_include_directories(museglimmer-hip PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${ROCM_PATH}/include
 )
 

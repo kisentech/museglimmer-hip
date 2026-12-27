@@ -21,6 +21,7 @@
 
 #include "museglimmer/server.hpp"
 #include "museglimmer/json.hpp"
+#include "web_ui_html.hpp"
 
 namespace museglimmer {
 
@@ -89,6 +90,19 @@ void send_http(int fd, int status, const char * status_text, const std::string &
                              status, status_text, content_type.c_str(), body.size());
     send_all(fd, hdr, static_cast<size_t>(hlen));
     if (!body.empty()) send_all(fd, body.data(), body.size());
+}
+
+void send_http_html(int fd, const unsigned char * data, size_t len) {
+    char hdr[512];
+    int hlen = std::snprintf(hdr, sizeof(hdr),
+                             "HTTP/1.1 200 OK\r\n"
+                             "Content-Type: text/html; charset=utf-8\r\n"
+                             "Content-Length: %zu\r\n"
+                             "Cache-Control: no-cache\r\n"
+                             "Connection: close\r\n\r\n",
+                             len);
+    send_all(fd, hdr, static_cast<size_t>(hlen));
+    send_all(fd, data, len);
 }
 
 void send_json_error(int fd, int status, const char * status_text, const std::string & msg) {
@@ -526,6 +540,51 @@ std::string extract_recipient(const std::string & hdr) {
     return r.empty() ? "user" : r;
 }
 
+// Extract the longest prefix of `buf` that ends on a complete UTF-8 codepoint boundary,
+// leaving only a valid incomplete trailing UTF-8 sequence (1..3 bytes) in `buf`.
+// Any genuinely invalid byte sequence is emitted immediately so streaming never stalls.
+std::string extract_complete_utf8(std::string & buf) {
+    size_t i = 0;
+    const size_t n = buf.size();
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(buf[i]);
+        if (b0 < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t need = 0;
+        if (b0 >= 0xC2 && b0 <= 0xDF) need = 2;
+        else if (b0 >= 0xE0 && b0 <= 0xEF) need = 3;
+        else if (b0 >= 0xF0 && b0 <= 0xF4) need = 4;
+        else {
+            // Invalid lead/continuation byte: emit as-is rather than stalling
+            ++i;
+            continue;
+        }
+        const size_t avail = std::min(need, n - i);
+        bool cont_ok = true;
+        for (size_t k = 1; k < avail; ++k) {
+            if ((static_cast<unsigned char>(buf[i + k]) & 0xC0) != 0x80) {
+                cont_ok = false;
+                break;
+            }
+        }
+        if (!cont_ok) {
+            ++i;
+            continue;
+        }
+        if (avail < need) {
+            // Valid incomplete UTF-8 sequence at end of buffer: wait for next token
+            break;
+        }
+        i += need;
+    }
+    if (i == 0) return {};
+    std::string ready = buf.substr(0, i);
+    buf.erase(0, i);
+    return ready;
+}
+
 // Streaming state-machine parser for Muse Glimmer 1.5 assistant output:
 //   " to=self<|message|>{reasoning}<|eom|><|start|>assistant to=<tool><|message|><atem:function_calls>...</atem:function_calls><|eom|>"
 //   " to=user<|message|>{content}<|eot|>"
@@ -543,6 +602,8 @@ struct MuseGlimmerStreamParser {
     std::string buf;
     std::string hold;
     std::string tool_buf;
+    std::string pending_reasoning_utf8;
+    std::string pending_content_utf8;
 
     std::string reasoning;
     std::string content;
@@ -557,13 +618,32 @@ struct MuseGlimmerStreamParser {
     void emit_reasoning(const std::string & s) {
         if (s.empty()) return;
         reasoning += s;
-        if (on_reasoning) on_reasoning(s);
+        if (on_reasoning) {
+            pending_reasoning_utf8 += s;
+            std::string ready = extract_complete_utf8(pending_reasoning_utf8);
+            if (!ready.empty()) on_reasoning(ready);
+        }
     }
 
     void emit_content(const std::string & s) {
         if (s.empty()) return;
         content += s;
-        if (on_content) on_content(s);
+        if (on_content) {
+            pending_content_utf8 += s;
+            std::string ready = extract_complete_utf8(pending_content_utf8);
+            if (!ready.empty()) on_content(ready);
+        }
+    }
+
+    void flush_utf8() {
+        if (!pending_reasoning_utf8.empty()) {
+            if (on_reasoning) on_reasoning(pending_reasoning_utf8);
+            pending_reasoning_utf8.clear();
+        }
+        if (!pending_content_utf8.empty()) {
+            if (on_content) on_content(pending_content_utf8);
+            pending_content_utf8.clear();
+        }
     }
 
     void flush_hold_as_content() {
@@ -621,6 +701,7 @@ struct MuseGlimmerStreamParser {
                 flush_hold_as_content();
             }
         }
+        flush_utf8();
         buf.clear();
         hold.clear();
         recipient.clear();
@@ -810,7 +891,7 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
         }
     }
 
-    std::string effort = "xhigh";
+    std::string effort = scfg.default_reasoning_effort;
     if (const Json * e = req.find("reasoning_effort"); e && e->is_string()) effort = e->as_string();
     if (const Json * kw = req.find("chat_template_kwargs"); kw && kw->is_object()) {
         if (const Json * e = kw->find("reasoning_effort"); e && e->is_string()) effort = e->as_string();
@@ -858,6 +939,10 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
     }
 
     SamplingParams sp;
+    sp.temperature = scfg.default_temperature;
+    sp.top_p       = scfg.default_top_p;
+    sp.top_k       = scfg.default_top_k;
+    sp.min_p       = scfg.default_min_p;
     if (const Json * v = req.find("temperature"); v && v->is_number()) sp.temperature = static_cast<float>(v->as_number());
     if (const Json * v = req.find("top_p"); v && v->is_number()) sp.top_p = static_cast<float>(v->as_number());
     if (const Json * v = req.find("top_k"); v && v->is_number()) sp.top_k = static_cast<int32_t>(v->as_int());
@@ -884,7 +969,7 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
         return;
     }
 
-    int32_t max_tokens = 2048;
+    int32_t max_tokens = scfg.default_max_tokens;
     if (const Json * v = req.find("max_tokens"); v && v->is_number()) max_tokens = static_cast<int32_t>(v->as_int());
     else if (const Json * v2 = req.find("max_completion_tokens"); v2 && v2->is_number()) max_tokens = static_cast<int32_t>(v2->as_int());
     if (max_tokens < 1) {
@@ -1196,7 +1281,63 @@ void handle_chat(int fd, Engine & engine, const Tokenizer & tok, const ServerCon
     }
 }
 
+bool parse_env_float(const char * name, float & out, float min_val, float max_val, bool min_inclusive) {
+    const char * raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return false;
+    char * end = nullptr;
+    errno = 0;
+    float v = std::strtof(raw, &end);
+    while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    const bool ok_min = min_inclusive ? (v >= min_val) : (v > min_val);
+    if (errno != 0 || end == raw || (end && *end != '\0') || !std::isfinite(v) || !ok_min || v > max_val) {
+        std::fprintf(stderr, "[server] warning: ignoring invalid %s='%s'\n", name, raw);
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_env_int32(const char * name, int32_t & out, int32_t min_val, int32_t max_val) {
+    const char * raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return false;
+    char * end = nullptr;
+    errno = 0;
+    long v = std::strtol(raw, &end, 10);
+    while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (errno != 0 || end == raw || (end && *end != '\0') || v < min_val || v > max_val) {
+        std::fprintf(stderr, "[server] warning: ignoring invalid %s='%s'\n", name, raw);
+        return false;
+    }
+    out = static_cast<int32_t>(v);
+    return true;
+}
+
+std::string trim_ws(const char * s) {
+    if (!s) return {};
+    const char * b = s;
+    while (*b && std::isspace(static_cast<unsigned char>(*b))) ++b;
+    const char * e = b + std::strlen(b);
+    while (e > b && std::isspace(static_cast<unsigned char>(*(e - 1)))) --e;
+    return std::string(b, static_cast<size_t>(e - b));
+}
+
 } // namespace
+
+void apply_server_config_env(ServerConfig & cfg) {
+    parse_env_float("MUSEGLIMMER_DEFAULT_TEMP",       cfg.default_temperature, 0.0f, 4.0f, true);
+    parse_env_float("MUSEGLIMMER_DEFAULT_TOP_P",      cfg.default_top_p,       0.0f, 1.0f, false);
+    parse_env_int32("MUSEGLIMMER_DEFAULT_TOP_K",      cfg.default_top_k,       0, kTopKCandidates);
+    parse_env_float("MUSEGLIMMER_DEFAULT_MIN_P",      cfg.default_min_p,       0.0f, 1.0f, true);
+    parse_env_int32("MUSEGLIMMER_DEFAULT_MAX_TOKENS", cfg.default_max_tokens,  1, 10000000);
+    if (const char * raw = std::getenv("MUSEGLIMMER_DEFAULT_REASONING_EFFORT")) {
+        std::string v = trim_ws(raw);
+        if (!v.empty() && v != "low" && v != "medium" && v != "high" && v != "xhigh" && v != "none" && v != "off") {
+            std::fprintf(stderr, "[server] warning: unusual MUSEGLIMMER_DEFAULT_REASONING_EFFORT='%s' (expected low|medium|high|xhigh|off or empty)\n",
+                         v.c_str());
+        }
+        cfg.default_reasoning_effort = v;
+    }
+}
 
 bool run_http_server(Engine & engine, const Tokenizer & tok, const ServerConfig & scfg) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1219,9 +1360,12 @@ bool run_http_server(Engine & engine, const Tokenizer & tok, const ServerConfig 
         std::perror("listen"); close(sfd); return false;
     }
 
-    std::printf("museglimmer-hip HTTP server listening on http://%s:%d (model=%s, ctx=%d, cache_ram=%zu MiB, cache_slots=%zu)\n",
+    std::printf("museglimmer-hip HTTP server listening on http://%s:%d (model=%s, ctx=%d, cache_ram=%zu MiB, cache_slots=%zu, defaults: temp=%.3g top_p=%.3g top_k=%d min_p=%.4g max_tokens=%d effort=%s)\n",
                 scfg.host.c_str(), scfg.port, scfg.model_name.c_str(), engine.max_ctx(),
-                scfg.cache_ram_mb, scfg.cache_max_slots);
+                scfg.cache_ram_mb, scfg.cache_max_slots,
+                scfg.default_temperature, scfg.default_top_p, scfg.default_top_k, scfg.default_min_p,
+                scfg.default_max_tokens,
+                scfg.default_reasoning_effort.empty() ? "(none)" : scfg.default_reasoning_effort.c_str());
     std::fflush(stdout);
 
     PrefixCache    pcache;
@@ -1264,8 +1408,22 @@ bool run_http_server(Engine & engine, const Tokenizer & tok, const ServerConfig 
             close(cfd);
             continue;
         }
+        // /health and built-in Web UI (/, /index.html, /favicon.ico) are auth-exempt
         if (path == "/health") {
             send_http(cfd, 200, "OK", "application/json", "{\"status\":\"ok\"}");
+            close(cfd);
+            continue;
+        }
+        if (method == "GET" && (path == "/" || path == "/index.html")) {
+            send_http_html(cfd, kWebUiHtml, kWebUiHtmlSize);
+            close(cfd);
+            continue;
+        }
+        if (method == "GET" && path == "/favicon.ico") {
+            const char * no_content =
+                "HTTP/1.1 204 No Content\r\n"
+                "Connection: close\r\n\r\n";
+            send_all(cfd, no_content, std::strlen(no_content));
             close(cfd);
             continue;
         }
