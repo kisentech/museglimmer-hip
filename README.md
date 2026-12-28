@@ -27,21 +27,40 @@ Designed for asymmetric dual-GPU consumer AMD hardware: **RX 7800 XT (`ROCm0`, `
 
 ## Benchmarks (`CTX=1048576`, `kv=fq4`, DFlash-2 B=4 graph)
 
-Hardware: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16), ROCm 10.2.0. Measured across 3 fresh loads (`bench/compare_glimmer.py`, `bench/depth_tg.py`).
+Hardware: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16), ROCm 10.2.0. Cold prefill and short decode were measured across 3 fresh loads × 2 rounds (`n = 6`, `MUSE_FUSE_AR=1`, `VISION=1`); depth, needle, quality, and VRAM rows come from `bench/compare_glimmer.py` and `bench/depth_tg.py`.
 
 | Metric | `museglimmer-hip` (DFlash-2, `fq4`, 1M ctx) | `llama.cpp` INT4-Q4_K (no draft) |
 |---|---:|---:|
-| Cold prefill (~4.7k tokens) | **660.1–664.1 tok/s** | 560.6 tok/s |
+| Cold prefill (4,717 tokens, `n = 6`) | **662.6 tok/s** (range 661.4–664.6, `s² = 1.18`) | 560.6 tok/s |
 | Depth prefill (21.5k / 43.4k / 122–130k tokens) | **600 / 541–554 / 388–399 tok/s** | — |
-| Short decode, `temp=0` (prose / coding / fiction) | **53.0 / 78.0 / 44.5 tok/s** (avg **58.5**, 23.2 vsteps/s) | 30.8 / 30.8 / 30.8 tok/s (avg 30.8) |
-| Short decode, `temp=1.0` (prose / coding / fiction) | **51.5 / 71.2 / 44.2 tok/s** (avg **55.6**, 22.9 vsteps/s) | — |
+| Short decode, `temp=0` (prose / coding / fiction, `n = 6`) | **53.2 / 73.4 / 44.1 tok/s** (avg **56.9**, 23.23 vsteps/s) | 30.8 / 30.8 / 30.8 tok/s (avg 30.8) |
+| Short decode, `temp=1.0` (prose / coding / fiction, `n = 6`) | **49.1 / 70.1 / 41.1 tok/s** (avg **53.4**, 22.95 vsteps/s) | — |
 | Depth decode step time (5.4k / 43.2k / 130k tokens) | **51.6 / 55.3 / 64.9–65.2 ms/step** (**48.9–49.7 tok/s** at 122–130k) | — |
 | Needle retrieval (8k & 43k 5/50/95%, 130k 50%) | **PASS** | — |
-| Quality / coding / vision checks (`temp=0`) | **3/3** quality, **3/3** code, **PASS** vision (855 ms) | 3/3 quality, 3/3 code |
-| Tokenizer oracle (`bench/tokenizer_check.py`) | **0 / 12,509** line mismatches (170,128 tokens) | — |
-| Peak VRAM with vision (RX 7800 XT / RX 9060 XT) | **14,550 / 13,431 MiB** (1,818 / 2,873 MiB free) | 8,878 / 8,680 MiB |
+| Quality / coding / vision checks (`temp=0`) | **3/3** quality, **3/3** code, **PASS** vision (792 ms) | 3/3 quality, 3/3 code |
+| Tokenizer oracle (`bench/tokenizer_check.py`) | **0 / 13,889** line mismatches (189,879 tokens) | — |
+| Peak VRAM with vision (RX 7800 XT / RX 9060 XT) | **14,550 / 13,430 MiB** (1,818 / 2,874 MiB free) | 8,878 / 8,680 MiB |
 
-With DFlash-2 and ViT-G/14 vision enabled, full model load takes ~7.85 s.
+With DFlash-2 and ViT-G/14 vision enabled, full model load takes ~7.7–7.9 s.
+
+### Variance breakdown (3 fresh loads × 2 rounds, `n = 6`)
+
+Unbiased sample variance (`s²`, `ddof = 1`), population variance (`σ²`, `ddof = 0`), standard deviation (`s`), and coefficient of variation (CV) across 256-token generations per task (distinct seeds for `temp=1.0`; unique prompt tags for cold prefill):
+
+| Metric | Mean | `s²` (`ddof=1`) | `σ²` (`ddof=0`) | `s` (CV) | Min – Max |
+|---|---:|---:|---:|---:|---:|
+| Cold prefill (`4,717 tok`, tok/s) | 662.56 | 1.1787 | 0.9822 | 1.09 (0.16%) | 661.43 – 664.61 |
+| Cold prefill latency (ms) | 7119.39 | 135.6070 | 113.0058 | 11.65 (0.16%) | 7097.40 – 7131.56 |
+| `temp=0` round avg `tg` (tok/s) | 56.92 | 0.1145 | 0.0954 | 0.34 (0.59%) | 56.57 – 57.25 |
+| `temp=0` round avg `vsteps/s` | 23.234 | 0.0003 | 0.0002 | 0.016 (0.07%) | 23.220 – 23.264 |
+| `temp=0` prose / coding / fiction `tg` (tok/s) | 53.25 / 73.38 / 44.13 | 6.97 / 8.61 / 0.51 | — | 2.64 / 2.93 / 0.72 | — |
+| `temp=0` prose / coding / fiction `step_ms` | 43.01 / 43.13 / 42.98 | 0.0016 / 0.0013 / 0.0004 | — | 0.04 / 0.04 / 0.02 | — |
+| `temp=1.0` round avg `tg` (tok/s) | 53.45 | 3.4754 | 2.8962 | 1.86 (3.49%) | 50.56 – 55.68 |
+| `temp=1.0` round avg `vsteps/s` | 22.954 | 0.0004 | 0.0003 | 0.020 (0.09%) | 22.931 – 22.979 |
+| `temp=1.0` prose / coding / fiction `tg` (tok/s) | 49.11 / 70.14 / 41.08 | 7.37 / 31.38 / 1.45 | — | 2.71 / 5.60 / 1.20 | — |
+| `temp=1.0` prose / coding / fiction accept (%) | 37.9 / 69.3 / 26.1 | 15.80 / 70.60 / 2.87 | — | 3.98 / 8.40 / 1.69 | — |
+
+Engine execution timing is stable (`prefill` CV `0.16%`, `verify_steps/s` CV `0.05–0.18%`). At `temp=1.0`, `tg` variance is dominated by DFlash-2 draft acceptance variance. At `temp=0`, Round 1 (partial prefill) and Round 2 (`restore_state` from the `n_prompt - 1` snapshot) each produced identical draft counts across all 3 loads (`s² = 0.0001–0.0040`, CV `0.02–0.09%` within each round), with a deterministic shift between Round 1 and Round 2 (`55.66 vs 50.84` prose, `70.70 vs 76.06` coding, `43.48 vs 44.79` fiction).
 
 ## Build
 

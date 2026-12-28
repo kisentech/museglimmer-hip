@@ -27,21 +27,40 @@
 
 ## 実測ベンチマーク（`CTX=1048576`, `kv=fq4`, DFlash-2 B=4 graph）
 
-計測環境: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16) / ROCm 10.2.0、3 回の fresh load で検証（`bench/compare_glimmer.py`, `bench/depth_tg.py`）。
+計測環境: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16) / ROCm 10.2.0。Cold Prefill および Short Decode は 3 回の fresh load × 2 ラウンド（`n = 6`, `MUSE_FUSE_AR=1`, `VISION=1`）で計測。深度別・Needle・品質・VRAM は `bench/compare_glimmer.py`, `bench/depth_tg.py` の結果。
 
 | 項目 | `museglimmer-hip` (DFlash-2, `fq4`, 1M ctx) | `llama.cpp` INT4-Q4_K (no draft) |
 |---|---:|---:|
-| Cold Prefill（約 4.7k トークン） | **660.1–664.1 tok/s** | 560.6 tok/s |
+| Cold Prefill（4,717 トークン, `n = 6`） | **662.6 tok/s**（範囲 661.4–664.6, `s² = 1.18`） | 560.6 tok/s |
 | 深度別 Prefill（21.5k / 43.4k / 122–130k トークン） | **600 / 541–554 / 388–399 tok/s** | — |
-| Short Decode, `temp=0`（prose / coding / fiction） | **53.0 / 78.0 / 44.5 tok/s**（平均 **58.5**、23.2 vsteps/s） | 30.8 / 30.8 / 30.8 tok/s（平均 30.8） |
-| Short Decode, `temp=1.0`（prose / coding / fiction） | **51.5 / 71.2 / 44.2 tok/s**（平均 **55.6**、22.9 vsteps/s） | — |
+| Short Decode, `temp=0`（prose / coding / fiction, `n = 6`） | **53.2 / 73.4 / 44.1 tok/s**（平均 **56.9**、23.23 vsteps/s） | 30.8 / 30.8 / 30.8 tok/s（平均 30.8） |
+| Short Decode, `temp=1.0`（prose / coding / fiction, `n = 6`） | **49.1 / 70.1 / 41.1 tok/s**（平均 **53.4**、22.95 vsteps/s） | — |
 | 深度別 Decode ステップ時間（5.4k / 43.2k / 130k トークン） | **51.6 / 55.3 / 64.9–65.2 ms/step**（122–130k で **48.9–49.7 tok/s**） | — |
 | Needle 検索（8k & 43k 5/50/95%、130k 50%） | **PASS** | — |
-| 品質 / コーディング / Vision 検証（`temp=0`） | 品質 **3/3**、コード **3/3**、Vision **PASS**（855 ms） | 品質 3/3、コード 3/3 |
-| トークナイザ照合（`bench/tokenizer_check.py`） | **0 / 12,509** 行不一致（170,128 トークン完全一致） | — |
-| ピーク VRAM（Vision 込, RX 7800 XT / RX 9060 XT） | **14,550 / 13,431 MiB**（空き 1,818 / 2,873 MiB） | 8,878 / 8,680 MiB |
+| 品質 / コーディング / Vision 検証（`temp=0`） | 品質 **3/3**、コード **3/3**、Vision **PASS**（792 ms） | 品質 3/3、コード 3/3 |
+| トークナイザ照合（`bench/tokenizer_check.py`） | **0 / 13,889** 行不一致（189,879 トークン完全一致） | — |
+| ピーク VRAM（Vision 込, RX 7800 XT / RX 9060 XT） | **14,550 / 13,430 MiB**（空き 1,818 / 2,874 MiB） | 8,878 / 8,680 MiB |
 
-DFlash-2 および ViT-G/14 Vision 有効時のフルロード所要時間は約 7.85 秒です。
+DFlash-2 および ViT-G/14 Vision 有効時のフルロード所要時間は約 7.7–7.9 秒です。
+
+### 分散の内訳（3 回の fresh load × 2 ラウンド、`n = 6`）
+
+各タスク 256 トークン生成時の不偏分散（`s²`, `ddof = 1`）・標本分散（`σ²`, `ddof = 0`）・標準偏差（`s`）・変動係数（CV）（`temp=1.0` は毎回異なるシード、Cold Prefill は毎回ユニークな先頭タグを付与）。
+
+| 指標 | 平均 | `s²` (`ddof=1`) | `σ²` (`ddof=0`) | `s` (CV) | 最小 – 最大 |
+|---|---:|---:|---:|---:|---:|
+| Cold Prefill（`4,717 tok`, tok/s） | 662.56 | 1.1787 | 0.9822 | 1.09 (0.16%) | 661.43 – 664.61 |
+| Cold Prefill 時間（ms） | 7119.39 | 135.6070 | 113.0058 | 11.65 (0.16%) | 7097.40 – 7131.56 |
+| `temp=0` ラウンド平均 `tg`（tok/s） | 56.92 | 0.1145 | 0.0954 | 0.34 (0.59%) | 56.57 – 57.25 |
+| `temp=0` ラウンド平均 `vsteps/s` | 23.234 | 0.0003 | 0.0002 | 0.016 (0.07%) | 23.220 – 23.264 |
+| `temp=0` prose / coding / fiction `tg`（tok/s） | 53.25 / 73.38 / 44.13 | 6.97 / 8.61 / 0.51 | — | 2.64 / 2.93 / 0.72 | — |
+| `temp=0` prose / coding / fiction `step_ms` | 43.01 / 43.13 / 42.98 | 0.0016 / 0.0013 / 0.0004 | — | 0.04 / 0.04 / 0.02 | — |
+| `temp=1.0` ラウンド平均 `tg`（tok/s） | 53.45 | 3.4754 | 2.8962 | 1.86 (3.49%) | 50.56 – 55.68 |
+| `temp=1.0` ラウンド平均 `vsteps/s` | 22.954 | 0.0004 | 0.0003 | 0.020 (0.09%) | 22.931 – 22.979 |
+| `temp=1.0` prose / coding / fiction `tg`（tok/s） | 49.11 / 70.14 / 41.08 | 7.37 / 31.38 / 1.45 | — | 2.71 / 5.60 / 1.20 | — |
+| `temp=1.0` prose / coding / fiction 採択率（%） | 37.9 / 69.3 / 26.1 | 15.80 / 70.60 / 2.87 | — | 3.98 / 8.40 / 1.69 | — |
+
+エンジン自体の実行時間は安定しています（Prefill の CV は `0.16%`、`verify_steps/s` の CV は `0.05–0.18%`）。`temp=1.0` の `tg` 分散は主に DFlash-2 ドラフト採択率の変動に由来します。`temp=0` では、Round 1（部分 Prefill）同士・Round 2（`n_prompt - 1` スナップショットからの `restore_state`）同士でそれぞれ 3 ロードすべてのドラフト採択数が完全一致し（各ラウンド内 `s² = 0.0001–0.0040`, CV `0.02–0.09%`）、Round 1 と Round 2 の間で決定論的な差が出ています（prose `55.66 vs 50.84`、coding `70.70 vs 76.06`、fiction `43.48 vs 44.79`）。
 
 ## ビルド
 

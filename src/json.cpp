@@ -127,6 +127,7 @@ private:
                     default: return false;
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 0x20) return false;
                 out.push_back(c);
             }
         }
@@ -212,21 +213,29 @@ private:
     }
 };
 
-void dump_into(const Json & j, std::string & out) {
+void dump_into(const Json & j, std::string & out, bool spaced) {
+    const char * comma = spaced ? ", " : ",";
+    const char * colon = spaced ? "\": " : "\":";
     switch (j.type()) {
         case Json::Type::Null: out += "null"; break;
         case Json::Type::Bool: out += j.as_bool() ? "true" : "false"; break;
         case Json::Type::Number: {
-            double d = j.as_number();
-            int64_t iv = j.as_int();
-            if (static_cast<double>(iv) == d && std::isfinite(d) && d >= -9e15 && d <= 9e15) {
-                out += std::to_string(iv);
-            } else if (std::isfinite(d)) {
-                char buf[64];
-                std::snprintf(buf, sizeof(buf), "%.17g", d);
-                out += buf;
+            if (j.is_int()) {
+                out += std::to_string(j.as_int());
             } else {
-                out += "null";
+                double d = j.as_number();
+                if (std::isfinite(d)) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "%.17g", d);
+                    std::string s(buf);
+                    if (spaced && s.find('.') == std::string::npos &&
+                        s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+                        s += ".0";
+                    }
+                    out += s;
+                } else {
+                    out += "null";
+                }
             }
             break;
         }
@@ -238,19 +247,19 @@ void dump_into(const Json & j, std::string & out) {
         case Json::Type::Array:
             out.push_back('[');
             for (size_t i = 0; i < j.as_array().size(); ++i) {
-                if (i > 0) out.push_back(',');
-                dump_into(j.as_array()[i], out);
+                if (i > 0) out += comma;
+                dump_into(j.as_array()[i], out, spaced);
             }
             out.push_back(']');
             break;
         case Json::Type::Object:
             out.push_back('{');
             for (size_t i = 0; i < j.as_object().size(); ++i) {
-                if (i > 0) out.push_back(',');
+                if (i > 0) out += comma;
                 out.push_back('"');
                 out += Json::escape_string(j.as_object()[i].first);
-                out += "\":";
-                dump_into(j.as_object()[i].second, out);
+                out += colon;
+                dump_into(j.as_object()[i].second, out, spaced);
             }
             out.push_back('}');
             break;
@@ -291,7 +300,13 @@ std::string Json::escape_string(const std::string & s) {
 
 std::string Json::dump() const {
     std::string out;
-    dump_into(*this, out);
+    dump_into(*this, out, false);
+    return out;
+}
+
+std::string Json::dump_spaced() const {
+    std::string out;
+    dump_into(*this, out, true);
     return out;
 }
 

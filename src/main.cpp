@@ -51,8 +51,10 @@ int main(int argc, char ** argv) {
     (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
 
     bool probe      = false;
+    bool do_selftest = false;
     bool do_serve   = false;
     bool do_chat    = false;
+    bool do_det     = false;
     bool do_tok_stdin = false;
     bool no_graphs  = false;
     bool symmetric  = false;
@@ -62,16 +64,20 @@ int main(int argc, char ** argv) {
     float   temp    = 1.0f;
     float   top_p   = 0.95f;
     int32_t top_k   = 64;
+    float   min_p   = 0.0f;
     std::string kv_mode_s = "f16";
     std::string effort    = "xhigh";
-    std::string host      = "0.0.0.0";
-    int         port      = 8080;
-    size_t      cache_ram_mb    = 16384;
-    size_t      cache_max_slots = 32;
+    museglimmer::ServerConfig scfg;
+    museglimmer::apply_server_config_env(scfg);
+    std::string host      = scfg.host;
+    int         port      = scfg.port;
+    size_t      cache_ram_mb    = scfg.cache_ram_mb;
+    size_t      cache_max_slots = scfg.cache_max_slots;
     if (const char * v = std::getenv("CACHE_RAM_MB"); v && *v) cache_ram_mb = static_cast<size_t>(std::max(0L, std::atol(v)));
     if (const char * v = std::getenv("CACHE_SLOTS"); v && *v)  cache_max_slots = static_cast<size_t>(std::max(0L, std::atol(v)));
     std::string key_file;
     std::string model_dir;
+    if (const char * v = std::getenv("MODEL_DIR"); v && *v) model_dir = v;
     std::string dflash_dir;
     int32_t     dflash_draft = 3;
     bool        enable_vision = false;
@@ -82,8 +88,10 @@ int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--probe") probe = true;
+        else if (a == "--self-test") do_selftest = true;
         else if (a == "--serve") do_serve = true;
         else if (a == "--chat") do_chat = true;
+        else if (a == "--determinism-test") do_det = true;
         else if (a == "--tokenize-stdin") do_tok_stdin = true;
         else if (a == "--no-graphs") no_graphs = true;
         else if (a == "--symmetric") symmetric = true;
@@ -92,14 +100,34 @@ int main(int argc, char ** argv) {
         else if (a == "--kv" && i + 1 < argc) kv_mode_s = argv[++i];
         else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
         else if (a == "--draft-max" && i + 1 < argc) dflash_draft = std::stoi(argv[++i]);
-        else if (a == "--effort" && i + 1 < argc) effort = argv[++i];
+        else if ((a == "--effort" || a == "--reasoning-effort") && i + 1 < argc) {
+            effort = argv[++i];
+            scfg.default_reasoning_effort = effort;
+        }
         else if (a == "--prompt" && i + 1 < argc) prompt_str = argv[++i];
         else if (a == "--gen" && i + 1 < argc) max_new = std::stoi(argv[++i]);
+        else if (a == "--max-tokens" && i + 1 < argc) {
+            int32_t mt = std::stoi(argv[++i]);
+            if (mt > 0) scfg.default_max_tokens = mt;
+        }
         else if (a == "--ctx" && i + 1 < argc) ctx_len = std::stoi(argv[++i]);
         else if (a == "--ubatch" && i + 1 < argc) ubatch = std::stoi(argv[++i]);
-        else if (a == "--temp" && i + 1 < argc) temp = std::stof(argv[++i]);
-        else if (a == "--top-p" && i + 1 < argc) top_p = std::stof(argv[++i]);
-        else if (a == "--top-k" && i + 1 < argc) top_k = std::stoi(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc) {
+            temp = std::stof(argv[++i]);
+            scfg.default_temperature = temp;
+        }
+        else if (a == "--top-p" && i + 1 < argc) {
+            top_p = std::stof(argv[++i]);
+            scfg.default_top_p = top_p;
+        }
+        else if (a == "--top-k" && i + 1 < argc) {
+            top_k = std::stoi(argv[++i]);
+            scfg.default_top_k = top_k;
+        }
+        else if (a == "--min-p" && i + 1 < argc) {
+            min_p = std::stof(argv[++i]);
+            scfg.default_min_p = min_p;
+        }
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if (a == "--cache-ram-mb" && i + 1 < argc) cache_ram_mb = static_cast<size_t>(std::max(0L, std::atol(argv[++i])));
@@ -107,6 +135,20 @@ int main(int argc, char ** argv) {
         else if (a == "--api-key-file" && i + 1 < argc) key_file = argv[++i];
         else if (a == "--selftest-restore" && i + 1 < argc) selftest_restore = argv[++i];
         else if (a[0] != '-') model_dir = a;
+    }
+
+    if (do_selftest) {
+        bool ok = museglimmer::run_chat_codec_self_test();
+        if (ok && !model_dir.empty()) {
+            museglimmer::Tokenizer tok_st;
+            std::string err_st;
+            if (!tok_st.load_from_dir(model_dir, err_st)) {
+                std::fprintf(stderr, "Tokenizer self-test error: %s\n", err_st.c_str());
+                return 1;
+            }
+            std::printf("[PASS] tokenizer loaded from %s (vocab=%zu)\n", model_dir.c_str(), tok_st.vocab_size());
+        }
+        return ok ? 0 : 1;
     }
 
     if (probe) {
@@ -181,7 +223,6 @@ int main(int argc, char ** argv) {
         if (getppid() != orig_ppid) {
             return 0;
         }
-        museglimmer::ServerConfig scfg;
         scfg.host            = host;
         scfg.port            = port;
         scfg.cache_ram_mb    = cache_ram_mb;
@@ -205,6 +246,7 @@ int main(int argc, char ** argv) {
     sp.temperature = temp;
     sp.top_p       = top_p;
     sp.top_k       = top_k;
+    sp.min_p       = min_p;
     std::vector<int32_t> stops = { tok.eos_id(), tok.end_of_text_id() };
     museglimmer::GenTimings timings;
 
@@ -222,5 +264,20 @@ int main(int argc, char ** argv) {
                 timings.output_tokens, timings.decode_ms,
                 timings.decode_ms > 0 ? timings.output_tokens * 1000.0 / timings.decode_ms : 0.0,
                 timings.accepted_tokens, timings.drafted_tokens, timings.verify_steps);
+
+    if (do_det) {
+        std::printf("\n=== Determinism Re-run ===\n");
+        engine.reset_cache();
+        museglimmer::GenTimings timings2;
+        auto out2 = engine.generate(ids, max_new, sp, stops, nullptr, timings2);
+        const size_t n = std::min(out.size(), out2.size());
+        size_t mismatches = (out.size() > out2.size()) ? (out.size() - out2.size()) : (out2.size() - out.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (out[i] != out2[i]) ++mismatches;
+        }
+        std::printf("  Determinism check: %zu/%zu mismatches (%s)\n",
+                    mismatches, out.size(), mismatches == 0 ? "PASS" : "FAIL");
+        if (mismatches != 0) return 1;
+    }
     return 0;
 }

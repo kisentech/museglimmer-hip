@@ -76,6 +76,13 @@ void launch_ar_sum_f16(float * ar_sum, const __half * local_f16,
                        uint32_t * ar_error,
                        const StepParams * d_params, uint32_t seq_off, int32_t n_elems, hipStream_t stream);
 
+void launch_ar_post_rmsnorm_add_f16(float * x_res, float * ar_sum, const __half * local_f16,
+                                    __half * self_mapped_f16, const __half * peer_mapped_f16,
+                                    uint32_t * flag_self, const uint32_t * flag_peer,
+                                    uint32_t * ar_error, const float * post_w,
+                                    const StepParams * d_params, uint32_t seq_off,
+                                    int32_t dim, float eps, int32_t batch, hipStream_t stream);
+
 void launch_post_rmsnorm_add(float * x_res, const float * branch_out, const float * post_w,
                              int32_t dim, float eps, int32_t batch, hipStream_t stream);
 

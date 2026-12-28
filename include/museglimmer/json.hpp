@@ -33,6 +33,7 @@ public:
     bool is_null()   const { return type_ == Type::Null; }
     bool is_bool()   const { return type_ == Type::Bool; }
     bool is_number() const { return type_ == Type::Number; }
+    bool is_int()    const { return type_ == Type::Number && is_int_; }
     bool is_string() const { return type_ == Type::String; }
     bool is_array()  const { return type_ == Type::Array; }
     bool is_object() const { return type_ == Type::Object; }
@@ -73,6 +74,8 @@ public:
     static bool        parse(const std::string & text, Json & out);
     static std::string escape_string(const std::string & s);
     std::string        dump() const;
+    // Python json.dumps(..., ensure_ascii=False) compatible spacing (": " and ", ").
+    std::string        dump_spaced() const;
 
 private:
     Type        type_     = Type::Null;

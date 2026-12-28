@@ -53,7 +53,8 @@ public:
     std::string format_chat(const std::vector<ChatMessage> & msgs,
                             const std::string & reasoning_effort = "xhigh",
                             bool add_generation_prompt = true,
-                            const std::vector<ToolDef> & tools = {}) const;
+                            const std::vector<ToolDef> & tools = {},
+                            const std::string & response_format_schema_json = "") const;
 
     int32_t bos_id() const { return bos_id_; }
     int32_t eos_id() const { return eos_id_; }

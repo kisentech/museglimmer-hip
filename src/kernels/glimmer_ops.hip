@@ -300,6 +300,114 @@ __global__ void k_ar_sum_f16_single(float * __restrict__ ar_sum,
     }
 }
 
+// Fused Coherent AllReduce + Post-RMSNorm + Residual Add for decode (batch <= 4, dim <= 7168).
+// Eliminates intermediate ar_sum VRAM round-trip and 104 kernel launches per decode/verify step.
+__global__ void k_ar_sum_post_rmsnorm_add_single(float * __restrict__ x_res,
+                                                 const __half * __restrict__ local_f16,
+                                                 __half * __restrict__ self_mapped_f16,
+                                                 const __half * __restrict__ peer_mapped_f16,
+                                                 uint32_t * __restrict__ flag_self,
+                                                 const uint32_t * __restrict__ flag_peer,
+                                                 uint32_t * __restrict__ ar_error,
+                                                 const float * __restrict__ post_w,
+                                                 const StepParams * __restrict__ d_params,
+                                                 uint32_t seq_off, int32_t dim, float eps, int32_t batch) {
+    __shared__ int   s_abort;
+    __shared__ float s_red[8];
+    const int tid  = threadIdx.x; // 256 threads
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) s_abort = (__hip_atomic_load(ar_error, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0) ? 1 : 0;
+    __syncthreads();
+    if (s_abort) return;
+
+    const uint32_t seq    = d_params->ar_seq_base + seq_off;
+    const size_t   slot   = static_cast<size_t>(seq & 3u) * kArSlotElems;
+    __half *       self_b = self_mapped_f16 + slot;
+    const __half * peer_b = peer_mapped_f16 + slot;
+
+    const int total_n4 = (batch * dim) >> 2;
+    for (int i = tid; i < total_n4; i += blockDim.x) {
+        reinterpret_cast<uint2 *>(self_b)[i] = reinterpret_cast<const uint2 *>(local_f16)[i];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence_system();
+        __hip_atomic_store(flag_self, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t t0  = static_cast<uint64_t>(wall_clock64());
+        const uint64_t lim = d_params->ar_timeout_ticks;
+        while (__hip_atomic_load(flag_peer, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) {
+            if (static_cast<uint64_t>(wall_clock64()) - t0 >= lim) {
+                __hip_atomic_store(ar_error, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                s_abort = 1;
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    if (s_abort) return;
+
+    constexpr int kMaxV4 = 7; // 7 * 256 * 4 = 7168 >= 6656
+    const int dim4 = dim >> 2;
+    const float4 * pw4 = reinterpret_cast<const float4 *>(post_w);
+
+    for (int bt = 0; bt < batch; ++bt) {
+        const size_t row_off4 = static_cast<size_t>(bt) * dim4;
+        const uint2 * loc4    = reinterpret_cast<const uint2 *>(local_f16) + row_off4;
+        const uint2 * peer4   = reinterpret_cast<const uint2 *>(peer_b)    + row_off4;
+        float4 *      xr4     = reinterpret_cast<float4 *>(x_res)          + row_off4;
+
+        float4 v_reg[kMaxV4];
+        float sum_sq = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kMaxV4; ++k) {
+            const int i4 = tid + k * 256;
+            if (i4 < dim4) {
+                const uint2 lv  = loc4[i4];
+                const uint2 pv  = peer4[i4];
+                const float2 l0 = __half22float2(*reinterpret_cast<const __half2 *>(&lv.x));
+                const float2 l1 = __half22float2(*reinterpret_cast<const __half2 *>(&lv.y));
+                const float2 p0 = __half22float2(*reinterpret_cast<const __half2 *>(&pv.x));
+                const float2 p1 = __half22float2(*reinterpret_cast<const __half2 *>(&pv.y));
+                const float4 v  = make_float4(l0.x + p0.x, l0.y + p0.y, l1.x + p1.x, l1.y + p1.y);
+                v_reg[k] = v;
+                sum_sq = fmaf(v.x, v.x, sum_sq);
+                sum_sq = fmaf(v.y, v.y, sum_sq);
+                sum_sq = fmaf(v.z, v.z, sum_sq);
+                sum_sq = fmaf(v.w, v.w, sum_sq);
+            }
+        }
+        sum_sq = warp_reduce_sum(sum_sq);
+        if (lane == 0) s_red[wid] = sum_sq;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s_red[lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0) s_red[0] = rsqrtf(v / static_cast<float>(dim) + eps);
+        }
+        __syncthreads();
+        const float inv_rms = s_red[0];
+
+#pragma unroll
+        for (int k = 0; k < kMaxV4; ++k) {
+            const int i4 = tid + k * 256;
+            if (i4 < dim4) {
+                const float4 w = pw4[i4];
+                float4 x       = xr4[i4];
+                const float4 v = v_reg[k];
+                x.x = fmaf(v.x * inv_rms, w.x, x.x);
+                x.y = fmaf(v.y * inv_rms, w.y, x.y);
+                x.z = fmaf(v.z * inv_rms, w.z, x.z);
+                x.w = fmaf(v.w * inv_rms, w.w, x.w);
+                xr4[i4] = x;
+            }
+        }
+        if (bt + 1 < batch) __syncthreads();
+    }
+}
+
 __global__ void k_ar_pack_q8_out(const __half * __restrict__ local_f16,
                                  __half * __restrict__ self_mapped_f16,
                                  const StepParams * __restrict__ d_params,
@@ -1698,6 +1806,27 @@ void launch_ar_sum_f16(float * ar_sum, const __half * local_f16,
         k_ar_barrier<<<1, 1, 0, stream>>>(flag_self, flag_peer, ar_error, d_params, seq_off);
         k_ar_unpack_q8_sum<<<grid, 128, 0, stream>>>(ar_sum, local_f16, peer_mapped_f16, d_params, seq_off, n_blocks, 0);
     }
+}
+
+void launch_ar_post_rmsnorm_add_f16(float * x_res, float * ar_sum, const __half * local_f16,
+                                    __half * self_mapped_f16, const __half * peer_mapped_f16,
+                                    uint32_t * flag_self, const uint32_t * flag_peer,
+                                    uint32_t * ar_error, const float * post_w,
+                                    const StepParams * d_params, uint32_t seq_off,
+                                    int32_t dim, float eps, int32_t batch, hipStream_t stream) {
+    static const bool env_fuse_ar = []() {
+        const char * s = std::getenv("MUSE_FUSE_AR");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    if (env_fuse_ar && batch <= 4 && dim <= 7 * 256 * 4 && (dim & 3) == 0) {
+        k_ar_sum_post_rmsnorm_add_single<<<1, 256, 0, stream>>>(
+            x_res, local_f16, self_mapped_f16, peer_mapped_f16,
+            flag_self, flag_peer, ar_error, post_w, d_params, seq_off, dim, eps, batch);
+        return;
+    }
+    launch_ar_sum_f16(ar_sum, local_f16, self_mapped_f16, peer_mapped_f16,
+                      flag_self, flag_peer, ar_error, d_params, seq_off, batch * dim, stream);
+    launch_post_rmsnorm_add(x_res, ar_sum, post_w, dim, eps, batch, stream);
 }
 
 void launch_post_rmsnorm_add(float * x_res, const float * branch_out, const float * post_w,

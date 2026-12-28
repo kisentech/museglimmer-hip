@@ -899,7 +899,19 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
     }
     if (effort == "none" || effort == "off") effort.clear();
 
-    std::string prompt = tok.format_chat(msgs, effort, true, tools);
+    std::string rf_schema_json;
+    if (const Json * rf = req.find("response_format"); rf && rf->is_object()) {
+        const Json * rtype = rf->find("type");
+        if (rtype && rtype->is_string() && rtype->as_string() == "json_schema") {
+            if (const Json * js = rf->find("json_schema"); js && js->is_object()) {
+                if (const Json * inner = js->find("schema"); inner && inner->is_object()) {
+                    rf_schema_json = inner->dump_spaced();
+                }
+            }
+        }
+    }
+
+    std::string prompt = tok.format_chat(msgs, effort, true, tools, rf_schema_json);
     auto raw_prompt_ids = tok.encode(prompt, true);
     std::vector<int32_t> prompt_ids;
     if (img_spans.empty()) {
@@ -987,6 +999,8 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
     }
 
     const uint64_t cur_req_id = ++pcache.req_seq;
+    const std::string comp_id = "chatcmpl-mg-" + std::to_string(cur_req_id);
+    const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
 
     bool client_alive = true;
     if (stream) {
@@ -1097,13 +1111,35 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
     std::vector<int32_t> stops = { tok.eos_id(), tok.end_of_text_id() };
     GenTimings timings;
 
+    auto last_ka = std::chrono::steady_clock::now();
     auto should_abort = [&]() -> bool {
         if (!client_alive) return true;
         if (is_client_disconnected(fd)) {
             client_alive = false;
             return true;
         }
+        if (stream) {
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration<double>(now - last_ka).count() >= 5.0) {
+                last_ka = now;
+                if (!send_all(fd, ": keepalive\n\n", 13)) {
+                    client_alive = false;
+                    return true;
+                }
+            }
+        }
         return false;
+    };
+
+    auto save_partial_prefill_if_safe = [&]() {
+        const size_t cur_len = engine.cached_tokens().size();
+        if (cur_len < 64) return;
+        for (const auto & pm : prompt_marks) {
+            const size_t beg = static_cast<size_t>(pm.token_offset);
+            const size_t end = beg + static_cast<size_t>(pm.n_tokens);
+            if (cur_len > beg && cur_len < end) return;
+        }
+        pcache.save_checkpoint(engine, cur_req_id);
     };
 
     auto resolve_finish_reason = [](const std::vector<ToolCall> & tcs, const GenTimings & t, int32_t max_tok) -> const char * {
@@ -1124,9 +1160,9 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
             Json choices = Json::array();
             choices.push_back(std::move(choice));
             Json chunk = Json::object();
-            chunk.set("id", "chatcmpl-museglimmer");
+            chunk.set("id", comp_id);
             chunk.set("object", "chat.completion.chunk");
-            chunk.set("created", static_cast<int64_t>(std::time(nullptr)));
+            chunk.set("created", created_ts);
             chunk.set("model", scfg.model_name);
             chunk.set("choices", std::move(choices));
             if (!send_sse_chunk(fd, chunk.dump())) {
@@ -1160,6 +1196,8 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
 
         if (client_alive) {
             pcache.save_checkpoint(engine, cur_req_id);
+        } else if (timings.stop_reason == StopReason::Aborted) {
+            save_partial_prefill_if_safe();
         }
 
         if (client_alive && !parser.tool_calls.empty()) {
@@ -1173,9 +1211,9 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
         if (!client_alive) return;
 
         Json fin = Json::object();
-        fin.set("id", "chatcmpl-museglimmer");
+        fin.set("id", comp_id);
         fin.set("object", "chat.completion.chunk");
-        fin.set("created", static_cast<int64_t>(std::time(nullptr)));
+        fin.set("created", created_ts);
         fin.set("model", scfg.model_name);
         Json choice = Json::object();
         choice.set("index", 0);
@@ -1192,9 +1230,9 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
             usage.set("completion_tokens", timings.output_tokens);
             usage.set("total_tokens", timings.prompt_tokens + timings.output_tokens);
             Json uchunk = Json::object();
-            uchunk.set("id", "chatcmpl-museglimmer");
+            uchunk.set("id", comp_id);
             uchunk.set("object", "chat.completion.chunk");
-            uchunk.set("created", static_cast<int64_t>(std::time(nullptr)));
+            uchunk.set("created", created_ts);
             uchunk.set("model", scfg.model_name);
             uchunk.set("choices", Json::array());
             uchunk.set("usage", std::move(usage));
@@ -1215,6 +1253,9 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
         return true;
     }, timings, img_ptr, on_prefill_done, should_abort);
     if (!client_alive) {
+        if (timings.stop_reason == StopReason::Aborted) {
+            save_partial_prefill_if_safe();
+        }
         log_req(timings, "stop", true);
         return;
     }
@@ -1248,9 +1289,9 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
     usage.set("total_tokens", timings.prompt_tokens + timings.output_tokens);
 
     Json resp = Json::object();
-    resp.set("id", "chatcmpl-museglimmer");
+    resp.set("id", comp_id);
     resp.set("object", "chat.completion");
-    resp.set("created", static_cast<int64_t>(std::time(nullptr)));
+    resp.set("created", created_ts);
     resp.set("model", scfg.model_name);
     resp.set("choices", std::move(choices));
     resp.set("usage", std::move(usage));
@@ -1439,6 +1480,8 @@ bool run_http_server(Engine & engine, const Tokenizer & tok, const ServerConfig 
             Json m = Json::object();
             m.set("id", scfg.model_name);
             m.set("object", "model");
+            m.set("created", static_cast<int64_t>(std::time(nullptr)));
+            m.set("owned_by", "museglimmer-hip");
             Json arr = Json::array();
             arr.push_back(std::move(m));
             Json resp = Json::object();
@@ -1468,6 +1511,81 @@ bool run_http_server(Engine & engine, const Tokenizer & tok, const ServerConfig 
     }
     close(sfd);
     return true;
+}
+
+bool run_chat_codec_self_test() {
+    bool ok = true;
+
+    // 1. JSON RFC 8259 control-char rejection, is_int(), and dump_spaced()
+    {
+        Json jbad;
+        ok = ok && !Json::parse(std::string("{\"a\":\"x\ny\"}"), jbad);
+        Json jok;
+        ok = ok && Json::parse("{\"i\":1,\"f\":1.0,\"s\":\"ok\"}", jok);
+        if (ok) {
+            const Json * ji = jok.find("i");
+            const Json * jf = jok.find("f");
+            ok = ok && ji && ji->is_int() && jf && !jf->is_int();
+            ok = ok && (jok.dump_spaced() == "{\"i\": 1, \"f\": 1.0, \"s\": \"ok\"}");
+        }
+    }
+
+    // 2. MuseGlimmerStreamParser: reasoning + ATEM tool calls (typed params) + UTF-8 streaming boundary
+    {
+        std::vector<ToolDef> tools;
+        ToolDef td;
+        td.name = "search";
+        td.description = "Search files";
+        td.parameters_json =
+            "{\"type\":\"object\",\"properties\":{"
+            "\"query\":{\"type\":\"string\"},"
+            "\"limit\":{\"type\":\"integer\"},"
+            "\"exact\":{\"type\":\"boolean\"}"
+            "}}";
+        tools.push_back(std::move(td));
+
+        std::string streamed_r, streamed_c;
+        MuseGlimmerStreamParser parser(
+            tools,
+            [&](const std::string & dr) { streamed_r += dr; },
+            [&](const std::string & dc) { streamed_c += dc; });
+
+        // Feed split UTF-8 kanji ('緒' = E7 B7 92) across pieces + ATEM tool call
+        const std::vector<std::string> pieces = {
+            " to=self", "<|message|>",
+            std::string("\xE4\xB8\x80\xE7\xB7", 5),
+            std::string("\x92\xE3\x81\xAB", 4),
+            "<|eom|>",
+            "<|start|>", "assistant to=search", "<|message|>",
+            "<atem:function_calls>\n<atem:invoke name=\"search\">\n"
+            "<atem:parameter name=\"query\">123</atem:parameter>\n"
+            "<atem:parameter name=\"limit\">5</atem:parameter>\n"
+            "<atem:parameter name=\"exact\">true</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls>",
+            "<|eot|>"
+        };
+        for (const auto & p : pieces) parser.feed(p);
+        parser.finish();
+
+        ok = ok && (parser.reasoning == "\xE4\xB8\x80\xE7\xB7\x92\xE3\x81\xAB") &&
+                   (streamed_r == parser.reasoning) &&
+                   parser.content.empty() && streamed_c.empty() &&
+                   parser.tool_calls.size() == 1 &&
+                   parser.tool_calls[0].name == "search" &&
+                   parser.tool_calls[0].arguments_json == "{\"query\":\"123\",\"limit\":5,\"exact\":true}";
+    }
+
+    // 3. UTF-8 boundary buffering helper directly
+    {
+        std::string buf("\xE4\xB8\x80\xE7\xB7", 5);
+        std::string d1 = extract_complete_utf8(buf);
+        buf.append("\x92\xE3\x81\xAB", 4);
+        std::string d2 = extract_complete_utf8(buf);
+        ok = ok && (d1 == "\xE4\xB8\x80" && d2 == "\xE7\xB7\x92\xE3\x81\xAB" && buf.empty());
+    }
+
+    std::printf("[%s] museglimmer chat codec & JSON self-test\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 } // namespace museglimmer

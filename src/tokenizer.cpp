@@ -504,15 +504,22 @@ std::string neutralise_text(const std::string & in) {
     return s;
 }
 
-std::string neutralise_name(const std::string & in) {
+std::string neutralise_header(const std::string & in) {
     std::string s = neutralise_text(in);
+    for (char & c : s) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+    return s;
+}
+
+std::string neutralise_attr(const std::string & in) {
+    std::string s = neutralise_header(in);
     std::string out;
     out.reserve(s.size());
     for (char c : s) {
-        if (c == '\r' || c == '\n') out.push_back(' ');
-        else if (c == '&') out += "&amp;";
+        if (c == '&')      out += "&amp;";
         else if (c == '"') out += "&quot;";
-        else if (c == '\'') out += "&apos;";
+        else if (c == '\'') out += "&#39;";
         else if (c == '<') out += "&lt;";
         else if (c == '>') out += "&gt;";
         else out.push_back(c);
@@ -533,15 +540,15 @@ std::string render_msg_content(const ChatMessage & m) {
 }
 
 std::string render_atem_call(const ToolCall & tc) {
-    std::string out = "<atem:function_calls>\n<atem:invoke name=\"" + neutralise_name(tc.name) + "\">\n";
+    std::string out = "<atem:function_calls>\n<atem:invoke name=\"" + neutralise_attr(tc.name) + "\">\n";
     Json args;
     if (Json::parse(tc.arguments_json, args) && args.is_object()) {
         for (const auto & kv : args.as_object()) {
-            out += "<atem:parameter name=\"" + neutralise_name(kv.first) + "\">";
+            out += "<atem:parameter name=\"" + neutralise_attr(kv.first) + "\">";
             if (kv.second.is_string())    out += neutralise_text(kv.second.as_string());
             else if (kv.second.is_bool()) out += kv.second.as_bool() ? "true" : "false";
             else if (kv.second.is_null()) out += "null";
-            else                          out += neutralise_text(kv.second.dump());
+            else                          out += neutralise_text(kv.second.dump_spaced());
             out += "</atem:parameter>\n";
         }
     }
@@ -566,14 +573,16 @@ std::string render_tool_defs_glimmer(const std::vector<ToolDef> & tools) {
         if (!t.parameters_json.empty()) {
             Json pj;
             if (Json::parse(t.parameters_json, pj) && pj.is_object()) {
-                if (!pj.contains("additionalProperties")) pj.set("additionalProperties", Json(false));
-                p_json = pj.dump();
+                if (!pj.as_object().empty()) {
+                    if (!pj.contains("additionalProperties")) pj.set("additionalProperties", Json(false));
+                    p_json = pj.dump_spaced();
+                }
             } else {
                 p_json = t.parameters_json;
             }
         }
-        out += "\n{\"name\": " + Json::escape_string(neutralise_name(t.name)) +
-               ", \"description\": " + Json::escape_string(neutralise_text(t.description)) +
+        out += "\n{\"name\": " + neutralise_text(Json(t.name).dump_spaced()) +
+               ", \"description\": " + neutralise_text(Json(t.description).dump_spaced()) +
                ", \"parameters\": " + neutralise_text(p_json) + "}";
     }
 
@@ -598,7 +607,8 @@ std::string render_tool_defs_glimmer(const std::vector<ToolDef> & tools) {
 std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
                                    const std::string & reasoning_effort,
                                    bool add_generation_prompt,
-                                   const std::vector<ToolDef> & tools) const {
+                                   const std::vector<ToolDef> & tools,
+                                   const std::string & response_format_schema_json) const {
     auto effort_strength = [](const std::string & eff) -> int {
         if (eff == "low")    return 8;
         if (eff == "medium") return 32;
@@ -646,6 +656,14 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
     if (!tools.empty()) {
         sys += render_tool_defs_glimmer(tools) + "\n\n";
     }
+    if (!response_format_schema_json.empty()) {
+        Json sj;
+        std::string s_str = (Json::parse(response_format_schema_json, sj) && sj.is_object())
+                            ? sj.dump_spaced()
+                            : response_format_schema_json;
+        sys += "In your final response to the user's latest message the output must adhere to the following json schema: " +
+               neutralise_text(s_str) + "\n\n";
+    }
     bool has_reasoning_strength = false;
     if (!sys_instructions.empty()) {
         std::string low = sys_instructions;
@@ -666,7 +684,7 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
            "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
            "# Valid recipients: \"self\", \"commentary\"";
     if (!tools.empty()) {
-        sys += ", \"[func_name] (e.g., " + neutralise_name(tools[0].name) + ")\"";
+        sys += ", \"[func_name] (e.g., " + neutralise_header(tools[0].name) + ")\"";
     }
     sys += ", \"user\".";
 
@@ -695,7 +713,7 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
                 }
                 for (size_t k = 0; k < m.tool_calls.size(); ++k) {
                     const auto & tc = m.tool_calls[k];
-                    out += "<|start|>assistant to=" + neutralise_name(tc.name) + "<|message|>" + render_atem_call(tc);
+                    out += "<|start|>assistant to=" + neutralise_header(tc.name) + "<|message|>" + render_atem_call(tc);
                     out += (k + 1 < m.tool_calls.size()) ? "<|eom|>" : end_token;
                 }
             } else if (!body.empty() || m.reasoning_content.empty()) {
@@ -707,11 +725,10 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
                 auto it = call_id_to_name.find(m.tool_call_id);
                 tname = (it != call_id_to_name.end()) ? it->second : m.tool_call_id;
             }
-            const std::string safe_tname = neutralise_name(tname);
-            out += "<|start|>tool " + safe_tname + "<|message|><tool_output name=\"" + safe_tname + "\">\n" +
+            out += "<|start|>tool " + neutralise_header(tname) + "<|message|><tool_output name=\"" + neutralise_attr(tname) + "\">\n" +
                    render_msg_content(m) + "\n</tool_output><|eot|>";
         } else {
-            out += "<|start|>" + neutralise_name(m.role) + "<|message|>" + render_msg_content(m) + "<|eot|>";
+            out += "<|start|>" + neutralise_header(m.role) + "<|message|>" + render_msg_content(m) + "<|eot|>";
         }
     }
     if (add_generation_prompt) {
