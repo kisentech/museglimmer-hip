@@ -1,6 +1,7 @@
 #pragma once
 
 #include "museglimmer/config.hpp"
+#include "museglimmer/proposal.hpp"
 #include "museglimmer/dflash2.hpp"
 #include "museglimmer/kernels.hpp"
 #include "museglimmer/model.hpp"
@@ -67,10 +68,11 @@ struct PromptImageSpan {
 };
 
 // Host-RAM snapshot of target KV caches (+ DFlash-2 ring buffers) at an exact token boundary.
-// Target K/V are replicated across both GPUs so only a single copy is kept in Host RAM.
+// Intermediate checkpoints can retain both GPU copies to preserve device-specific rounding.
 struct EngineStateSnapshot {
     int32_t                cur_pos    = 0;
     KvCacheMode            kv_mode    = KvCacheMode::FP16;
+    bool                   per_device = false;
     bool                   has_dflash = false;
     std::vector<int32_t>   tokens;
     std::vector<ImageMark> images;
@@ -134,9 +136,9 @@ public:
                                   const std::vector<ImageMark> & prompt_imgs);
 
     // Save/restore target KV caches (+ DFlash-2 ring buffers) to/from Host RAM.
-    bool   save_state(EngineStateSnapshot & out);
+    bool   save_state(EngineStateSnapshot & out, bool per_device = false);
     bool   restore_state(const EngineStateSnapshot & snap);
-    size_t estimate_state_bytes() const;
+    size_t estimate_state_bytes(bool per_device = false) const;
     bool   run_restore_selftest(int32_t n_tokens, int32_t iters);
 
     // Generates completion for prompt_ids, streaming each token ID via callback (return false to stop).
@@ -151,7 +153,8 @@ public:
                                   GenTimings & timings,
                                   const std::vector<PromptImageSpan> * images = nullptr,
                                   const std::function<void()> & on_prefill_done = nullptr,
-                                  const std::function<bool()> & should_abort = nullptr);
+                                  const std::function<bool()> & should_abort = nullptr,
+                                  const std::function<void()> & on_checkpoint = nullptr);
 
     VisionEncoder * vision() { return vision_.is_loaded() ? &vision_ : nullptr; }
     bool has_vision() const { return vision_.is_loaded(); }
@@ -226,6 +229,7 @@ private:
         // Mapped coherent AllReduce ping-pong buffers (4 slots)
         __half *   ar_mapped_f16 = nullptr;
         uint32_t * ar_flag       = nullptr;
+        uint64_t * ar_wait_ticks = nullptr;
         uint32_t * ar_error      = nullptr;
         __half *   bcast_mapped  = nullptr;
         uint32_t * bcast_flag    = nullptr;
@@ -245,6 +249,8 @@ private:
 
         // Static HIP graphs per split-KV depth bucket (0: <32k, 1: <128k, 2: >=128k)
         static constexpr int kNumSplitBuckets = 3;
+        // Index 0 for draft B=4, indices 1..4 for inject.
+        hipGraphExec_t df_exec[5] = {};
         hipGraph_t     graph_b1[kNumSplitBuckets]      = {};
         hipGraphExec_t graph_exec_b1[kNumSplitBuckets] = {};
         hipGraph_t     graph_b4[kNumSplitBuckets]      = {};
@@ -259,11 +265,18 @@ private:
                        const std::vector<PromptImageSpan> * images = nullptr, int32_t pos_start = 0,
                        int32_t global_n_splits = 16);
     void capture_decode_graph();
+    struct VerifyWait {
+        double host[2] = {};
+        double peer[2] = {};
+        double global_attn[2] = {};
+    };
     void run_forward_step(const int32_t * tokens, int32_t pos_start, int32_t batch,
                           bool compute_logits, bool all_logits = false, bool capture_taps = false,
-                          const std::vector<PromptImageSpan> * images = nullptr);
+                          const std::vector<PromptImageSpan> * images = nullptr, VerifyWait * wait = nullptr);
+    void dispatch_dflash(int slot, const std::function<void()> & enqueue);
     void run_dflash_inject(int32_t pos_start, int32_t batch);
-    void run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft, std::vector<int32_t> & out_drafts);
+    void run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft, std::vector<int32_t> & out_drafts,
+                          DraftProposal * proposals, double temperature, std::mt19937_64 & rng);
     void check_ar_error();
     struct SampleCand {
         int32_t id;

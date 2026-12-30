@@ -39,6 +39,7 @@ struct StepParams {
     int32_t  batch;
     uint32_t ar_seq_base;
     uint64_t ar_timeout_ticks;
+    uint64_t * ar_wait_ticks; // Optional mapped verify timing array indexed by seq_off.
 };
 
 struct ArgmaxResult {
@@ -101,6 +102,20 @@ void launch_fq4_gemm_f16(const WTileFq4 * tiles, ActI8 x, __half * y_f16,
 
 void launch_fq4_gemm_f32(const WTileFq4 * tiles, ActI8 x, float * y_f32,
                          int32_t rows, int32_t cols, int32_t batch, hipStream_t stream);
+
+// Independent B=4 projections with the same quantized input. Rows are
+// multiples of 16. The optional last pair is used for K/V. With K/V,
+// main.second and main.out_second may be null for DFlash Q/K/V.
+struct ProjectionPair {
+    const WTileFq4 * first;
+    const WTileFq4 * second;
+    float * out_first;
+    float * out_second;
+    int32_t rows;
+};
+
+void launch_verify_projections(ActI8 x, int32_t cols, ProjectionPair main,
+                               ProjectionPair kv, hipStream_t stream);
 
 // --- Muse Glimmer Attention (QK-Norm + rotate_half RoPE on local only + SWA-2048 + Gated SDPA) ---
 // Prepares Q (in-place -> q_out) and writes K, V to ring buffer (local SWA) or linear cache (global).

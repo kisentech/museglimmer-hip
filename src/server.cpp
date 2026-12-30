@@ -358,7 +358,7 @@ struct PrefixCache {
         return Engine::safe_prefix_lcp(cached, cached_imgs, prompt, prompt_imgs);
     }
 
-    void save_checkpoint(Engine & engine, uint64_t seq) {
+    void save_checkpoint(Engine & engine, uint64_t seq, bool intermediate = false) {
         if (max_bytes == 0 || max_slots == 0) return;
         const auto & toks = engine.cached_tokens();
         const auto & imgs = engine.cached_images();
@@ -371,7 +371,7 @@ struct PrefixCache {
                 return;
             }
         }
-        const size_t est_bytes = engine.estimate_state_bytes();
+        const size_t est_bytes = engine.estimate_state_bytes(intermediate);
         if (est_bytes == 0 || est_bytes > max_bytes) return;
 
         auto total_bytes = [&]() {
@@ -408,7 +408,7 @@ struct PrefixCache {
 
         Slot cs;
         cs.last_used = seq;
-        if (!engine.save_state(cs.snap)) return;
+        if (!engine.save_state(cs.snap, intermediate)) return;
         slots.push_back(std::move(cs));
     }
 };
@@ -1054,6 +1054,17 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
                 best_slot     = si;
             }
         }
+        if (std::getenv("MUSE_PROFILE_CACHE")) {
+            size_t raw = 0;
+            auto measure = [&](const auto & tokens) {
+                auto m = std::mismatch(tokens.begin(), tokens.end(), prompt_ids.begin(), prompt_ids.end());
+                raw = std::max(raw, static_cast<size_t>(m.first - tokens.begin()));
+            };
+            measure(engine.cached_tokens());
+            for (const auto & slot : pcache.slots) measure(slot.snap.tokens);
+            std::fprintf(stderr, "[cache] prompt=%zu raw=%zu safe=%zu slots=%zu\n",
+                         prompt_ids.size(), raw, std::max(best_live, best_slot_lcp), pcache.slots.size());
+        }
         if (best_slot >= 0 && best_slot_lcp > best_live) {
             auto tr0 = std::chrono::steady_clock::now();
             if (engine.restore_state(pcache.slots[best_slot].snap)) {
@@ -1095,6 +1106,9 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
 
     auto on_prefill_done = [&]() {
         pcache.save_checkpoint(engine, cur_req_id);
+    };
+    auto on_checkpoint = [&]() {
+        pcache.save_checkpoint(engine, cur_req_id, true);
     };
 
     auto log_req = [&](const GenTimings & t, const char * finish_reason, bool aborted) {
@@ -1190,7 +1204,7 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
             engine.generate(prompt_ids, max_tokens, sp, stops, [&](int32_t id) {
                 parser.feed(tok.decode_token(id));
                 return client_alive;
-            }, timings, img_ptr, on_prefill_done, should_abort);
+            }, timings, img_ptr, on_prefill_done, should_abort, on_checkpoint);
         }
         parser.finish();
 
@@ -1251,7 +1265,7 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
             return false;
         }
         return true;
-    }, timings, img_ptr, on_prefill_done, should_abort);
+    }, timings, img_ptr, on_prefill_done, should_abort, on_checkpoint);
     if (!client_alive) {
         if (timings.stop_reason == StopReason::Aborted) {
             save_partial_prefill_if_safe();

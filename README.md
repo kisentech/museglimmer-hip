@@ -17,7 +17,8 @@ Designed for asymmetric dual-GPU consumer AMD hardware: **RX 7800 XT (`ROCm0`, `
 - **FQ4 global KV cache (up to 1M context) & GQA-shared HIP kernels**:
   - Global KV cache supports `fq4` (group size 32, 4.06 KiB/tok global; local SWA-2048 rings stay FP16) or `f16` (13.0 KiB/tok global).
   - **Prefill (GQA-shared WMMA)**: 4 Q heads per CTA share one `[16, 128]` LDS K/V tile with vectorized `uint32` Q4 / `uint4` FP16 loads (~2.6× faster global attention at 42k).
-  - **Decode (GQA-shared WMMA FlashDecoding)**: 1 CTA handles all local Q heads belonging to one `kv_h` × `B` tokens (up to 64 queries) via FP16 WMMA, reading each `[16, 128]` K/V tile once (`uint32` Q4 / `uint4` FP16 loads) with depth-scaled Split-KV buckets (`SPLIT_BUCKETS`, default `16,64,256`) captured as HIP Graphs.
+  - **Decode (GQA-shared WMMA FlashDecoding)**: At B=4, FQ4 groups up to eight Q heads sharing one KV head per CTA and keeps Q in registers. HIP Graphs retain depth-dependent Split-KV buckets (`SPLIT_BUCKETS`, default `16,64,256`). Set `MUSE_ATTN_COMPACT=0` to restore the original layout of up to 16 heads.
+  - **DFlash-2**: At B=4, grouped projections combine draft Q/K/V, FFN gate/up, and inject K/V. Set `MUSE_DF_GROUPED=0` to use separate launches.
 - **OpenAI-compatible HTTP/SSE server & engineering safeguards**:
   - Endpoints: `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE, tool calls, multimodal images, thinking/reasoning effort, `stream_options.include_usage`).
   - **No pageable memory in request-path async copies**: `save_state`, `restore_state`, image embedding splice, and `VisionEncoder::encode_image_rgb` stage through per-device pinned ring buffers (`PinnedStager`), and `main()` sets `PR_SET_THP_DISABLE`. Request-path HIP failures throw into `handle_chat`'s `try/catch` instead of terminating the process.
@@ -109,6 +110,7 @@ For personal paths, you can create a local gitignored `start.local.sh` wrapper t
 - `bench/switch_thrash.py` — alternating conversation switch stress test.
 - `MODEL_DIR=/path/to/model bench/tokenizer_check.py` — `o200k_base` pre-tokenizer + BPE oracle check (`--tokenize-stdin`).
 - `bench/compare_glimmer.py` — 4.7k prefill, real-task decode (`verify_steps`), quality, coding, 4 Hz VRAM.
+- [Long-context cache and Verify measurements (Japanese)](bench/PERF-20261230.md) — `bench/long_cache.py`, `bench/verify_ab.py`, and `bench/verify_kernels.sh`.
 - `bench/depth_tg.py` — prefill, decode (`verify_steps`), and needle retrieval across 8k–128k depths.
 - `bench/sampling_check.py` — factual accuracy sweep across temperatures 0.2–2.0.
 

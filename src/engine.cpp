@@ -151,6 +151,11 @@ void Engine::allocate_scratch(int dev) {
     *s.ar_flag = 0;
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&s.ar_error), sizeof(uint32_t), hipHostMallocMapped | hipHostMallocCoherent));
     *s.ar_error = 0;
+    s.h_params->ar_wait_ticks = nullptr;
+    if (std::getenv("MUSE_PROFILE_DF2")) {
+        HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&s.ar_wait_ticks), 128 * sizeof(uint64_t),
+                                hipHostMallocMapped | hipHostMallocCoherent));
+    }
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&s.bcast_mapped), kArBufElems * sizeof(__half), hipHostMallocMapped | hipHostMallocCoherent));
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&s.bcast_flag), sizeof(uint32_t), hipHostMallocMapped | hipHostMallocCoherent));
     *s.bcast_flag = 0;
@@ -166,6 +171,9 @@ void Engine::allocate_scratch(int dev) {
 void Engine::free_scratch(int dev) {
     HIP_CHECK(hipSetDevice(dev));
     auto & s = sc_[dev];
+    for (auto & exec : s.df_exec) {
+        if (exec) { (void)hipGraphExecDestroy(exec); exec = nullptr; }
+    }
     for (int b = 0; b < DevScratch::kNumSplitBuckets; ++b) {
         if (s.graph_exec_b1[b]) { (void)hipGraphExecDestroy(s.graph_exec_b1[b]); s.graph_exec_b1[b] = nullptr; }
         if (s.graph_b1[b])      { (void)hipGraphDestroy(s.graph_b1[b]); s.graph_b1[b] = nullptr; }
@@ -216,7 +224,7 @@ void Engine::free_scratch(int dev) {
         if (pe.e_ar2)   (void)hipEventDestroy(pe.e_ar2);
     }
     s.prof_ev.clear();
-    fh(s.ar_mapped_f16); fh(s.ar_flag); fh(s.ar_error); fh(s.bcast_mapped); fh(s.bcast_flag);
+    fh(s.ar_mapped_f16); fh(s.ar_flag); fh(s.ar_error); fh(s.ar_wait_ticks); fh(s.bcast_mapped); fh(s.bcast_flag);
     s.stager.destroy();
     if (s.stream) { (void)hipStreamDestroy(s.stream); s.stream = nullptr; }
 }
@@ -359,7 +367,7 @@ size_t Engine::safe_prefix_lcp(const std::vector<int32_t> &   cached_toks,
     return ring_safe ? lcp : 0;
 }
 
-size_t Engine::estimate_state_bytes() const {
+size_t Engine::estimate_state_bytes(bool per_device) const {
     if (!initialized_ || cached_tokens_.empty()) return 0;
     const int32_t cur_pos = static_cast<int32_t>(cached_tokens_.size());
     const int32_t K = ModelConfig::kKvDim;
@@ -373,6 +381,7 @@ size_t Engine::estimate_state_bytes() const {
         const size_t s_bytes = static_cast<size_t>(cur_pos) * (K >> 5) * sizeof(__half);
         total += 2ull * ModelConfig::kNumGlobalLayers * (p_bytes + 2 * s_bytes);
     }
+    if (per_device) total += total - cached_tokens_.size() * sizeof(int32_t);
     if (dflash_enabled_) {
         const size_t df_rows = static_cast<size_t>(std::min(cur_pos, ModelConfig::kSlidingWindow));
         for (int d = 0; d < 2; ++d) {
@@ -382,7 +391,7 @@ size_t Engine::estimate_state_bytes() const {
     return total;
 }
 
-bool Engine::save_state(EngineStateSnapshot & out) {
+bool Engine::save_state(EngineStateSnapshot & out, bool per_device) {
     if (!initialized_ || cached_tokens_.empty()) return false;
     const int32_t cur_pos = static_cast<int32_t>(cached_tokens_.size());
     if (cur_pos <= 0 || cur_pos > cfg_.max_ctx) return false;
@@ -419,51 +428,56 @@ bool Engine::save_state(EngineStateSnapshot & out) {
         }
     }
 
-    // Target K/V are replicated on both GPUs; download once from GPU 1 (PCIe Gen4 x16, ~8x faster than GPU 0 Gen3 x4).
-    HIP_CHECK_THROW(hipSetDevice(1));
-    out.local_k.resize(ModelConfig::kNumLocalLayers * local_bytes_per_layer);
-    out.local_v.resize(ModelConfig::kNumLocalLayers * local_bytes_per_layer);
-    for (int i = 0; i < ModelConfig::kNumLocalLayers; ++i) {
-        sc_[1].stager.download(sc_[1].stream, out.local_k.data() + i * local_bytes_per_layer,
-                               sc_[1].k_local_f16[i], local_bytes_per_layer);
-        sc_[1].stager.download(sc_[1].stream, out.local_v.data() + i * local_bytes_per_layer,
-                               sc_[1].v_local_f16[i], local_bytes_per_layer);
-    }
+    out.per_device = per_device;
+    const int copies = per_device ? 2 : 1;
+    for (int copy = 0; copy < copies; ++copy) {
+        const int d = 1 - copy;
+        HIP_CHECK_THROW(hipSetDevice(d));
+        out.local_k.resize(copies * ModelConfig::kNumLocalLayers * local_bytes_per_layer);
+        out.local_v.resize(copies * ModelConfig::kNumLocalLayers * local_bytes_per_layer);
+        for (int i = 0; i < ModelConfig::kNumLocalLayers; ++i) {
+            sc_[d].stager.download(sc_[d].stream, out.local_k.data() + (i + copy * ModelConfig::kNumLocalLayers) * local_bytes_per_layer,
+                                   sc_[d].k_local_f16[i], local_bytes_per_layer);
+            sc_[d].stager.download(sc_[d].stream, out.local_v.data() + (i + copy * ModelConfig::kNumLocalLayers) * local_bytes_per_layer,
+                                   sc_[d].v_local_f16[i], local_bytes_per_layer);
+        }
 
-    if (cfg_.kv_mode == KvCacheMode::FP16) {
-        const size_t g_bytes = static_cast<size_t>(cur_pos) * K * sizeof(__half);
-        out.global_k_f16.resize(ModelConfig::kNumGlobalLayers * g_bytes);
-        out.global_v_f16.resize(ModelConfig::kNumGlobalLayers * g_bytes);
-        for (int i = 0; i < ModelConfig::kNumGlobalLayers; ++i) {
-            sc_[1].stager.download(sc_[1].stream, out.global_k_f16.data() + i * g_bytes,
-                                   sc_[1].k_global_f16[i], g_bytes);
-            sc_[1].stager.download(sc_[1].stream, out.global_v_f16.data() + i * g_bytes,
-                                   sc_[1].v_global_f16[i], g_bytes);
-        }
-    } else {
-        const size_t p_bytes = static_cast<size_t>(cur_pos) * (K >> 1);
-        const size_t s_bytes = static_cast<size_t>(cur_pos) * (K >> 5) * sizeof(__half);
-        out.global_k_q4.resize(ModelConfig::kNumGlobalLayers * p_bytes);
-        out.global_k_qs.resize(ModelConfig::kNumGlobalLayers * s_bytes);
-        out.global_k_qo.resize(ModelConfig::kNumGlobalLayers * s_bytes);
-        out.global_v_q4.resize(ModelConfig::kNumGlobalLayers * p_bytes);
-        out.global_v_qs.resize(ModelConfig::kNumGlobalLayers * s_bytes);
-        out.global_v_qo.resize(ModelConfig::kNumGlobalLayers * s_bytes);
-        for (int i = 0; i < ModelConfig::kNumGlobalLayers; ++i) {
-            sc_[1].stager.download(sc_[1].stream, out.global_k_q4.data() + i * p_bytes,
-                                   sc_[1].k_global_q4[i], p_bytes);
-            sc_[1].stager.download(sc_[1].stream, out.global_k_qs.data() + i * s_bytes,
-                                   sc_[1].k_global_qs[i], s_bytes);
-            sc_[1].stager.download(sc_[1].stream, out.global_k_qo.data() + i * s_bytes,
-                                   sc_[1].k_global_qo[i], s_bytes);
-            sc_[1].stager.download(sc_[1].stream, out.global_v_q4.data() + i * p_bytes,
-                                   sc_[1].v_global_q4[i], p_bytes);
-            sc_[1].stager.download(sc_[1].stream, out.global_v_qs.data() + i * s_bytes,
-                                   sc_[1].v_global_qs[i], s_bytes);
-            sc_[1].stager.download(sc_[1].stream, out.global_v_qo.data() + i * s_bytes,
-                                   sc_[1].v_global_qo[i], s_bytes);
+        if (cfg_.kv_mode == KvCacheMode::FP16) {
+            const size_t g_bytes = static_cast<size_t>(cur_pos) * K * sizeof(__half);
+            out.global_k_f16.resize(copies * ModelConfig::kNumGlobalLayers * g_bytes);
+            out.global_v_f16.resize(copies * ModelConfig::kNumGlobalLayers * g_bytes);
+            for (int i = 0; i < ModelConfig::kNumGlobalLayers; ++i) {
+                sc_[d].stager.download(sc_[d].stream, out.global_k_f16.data() + (i + copy * ModelConfig::kNumGlobalLayers) * g_bytes,
+                                       sc_[d].k_global_f16[i], g_bytes);
+                sc_[d].stager.download(sc_[d].stream, out.global_v_f16.data() + (i + copy * ModelConfig::kNumGlobalLayers) * g_bytes,
+                                       sc_[d].v_global_f16[i], g_bytes);
+            }
+        } else {
+            const size_t p_bytes = static_cast<size_t>(cur_pos) * (K >> 1);
+            const size_t s_bytes = static_cast<size_t>(cur_pos) * (K >> 5) * sizeof(__half);
+            out.global_k_q4.resize(copies * ModelConfig::kNumGlobalLayers * p_bytes);
+            out.global_k_qs.resize(copies * ModelConfig::kNumGlobalLayers * s_bytes);
+            out.global_k_qo.resize(copies * ModelConfig::kNumGlobalLayers * s_bytes);
+            out.global_v_q4.resize(copies * ModelConfig::kNumGlobalLayers * p_bytes);
+            out.global_v_qs.resize(copies * ModelConfig::kNumGlobalLayers * s_bytes);
+            out.global_v_qo.resize(copies * ModelConfig::kNumGlobalLayers * s_bytes);
+            for (int i = 0; i < ModelConfig::kNumGlobalLayers; ++i) {
+                sc_[d].stager.download(sc_[d].stream, out.global_k_q4.data() + (i + copy * ModelConfig::kNumGlobalLayers) * p_bytes,
+                                       sc_[d].k_global_q4[i], p_bytes);
+                sc_[d].stager.download(sc_[d].stream, out.global_k_qs.data() + (i + copy * ModelConfig::kNumGlobalLayers) * s_bytes,
+                                       sc_[d].k_global_qs[i], s_bytes);
+                sc_[d].stager.download(sc_[d].stream, out.global_k_qo.data() + (i + copy * ModelConfig::kNumGlobalLayers) * s_bytes,
+                                       sc_[d].k_global_qo[i], s_bytes);
+                sc_[d].stager.download(sc_[d].stream, out.global_v_q4.data() + (i + copy * ModelConfig::kNumGlobalLayers) * p_bytes,
+                                       sc_[d].v_global_q4[i], p_bytes);
+                sc_[d].stager.download(sc_[d].stream, out.global_v_qs.data() + (i + copy * ModelConfig::kNumGlobalLayers) * s_bytes,
+                                       sc_[d].v_global_qs[i], s_bytes);
+                sc_[d].stager.download(sc_[d].stream, out.global_v_qo.data() + (i + copy * ModelConfig::kNumGlobalLayers) * s_bytes,
+                                       sc_[d].v_global_qo[i], s_bytes);
+            }
         }
     }
+    HIP_CHECK_THROW(hipSetDevice(1));
 
     if (dflash_enabled_) {
         const size_t dkv_bytes = df_local_rows * plan_.df_kv_heads[1] * ModelConfig::kHeadDim * sizeof(__half);
@@ -497,25 +511,26 @@ bool Engine::restore_state(const EngineStateSnapshot & snap) {
     const size_t local_bytes_per_layer = local_rows * K * sizeof(__half);
     const size_t df_local_rows = static_cast<size_t>(std::min(cur_pos, ModelConfig::kSlidingWindow));
 
-    if (snap.local_k.size() != ModelConfig::kNumLocalLayers * local_bytes_per_layer ||
-        snap.local_v.size() != ModelConfig::kNumLocalLayers * local_bytes_per_layer) {
+    const int copies = snap.per_device ? 2 : 1;
+    if (snap.local_k.size() != copies * ModelConfig::kNumLocalLayers * local_bytes_per_layer ||
+        snap.local_v.size() != copies * ModelConfig::kNumLocalLayers * local_bytes_per_layer) {
         return false;
     }
     if (cfg_.kv_mode == KvCacheMode::FP16) {
         const size_t g_bytes = static_cast<size_t>(cur_pos) * K * sizeof(__half);
-        if (snap.global_k_f16.size() != ModelConfig::kNumGlobalLayers * g_bytes ||
-            snap.global_v_f16.size() != ModelConfig::kNumGlobalLayers * g_bytes) {
+        if (snap.global_k_f16.size() != copies * ModelConfig::kNumGlobalLayers * g_bytes ||
+            snap.global_v_f16.size() != copies * ModelConfig::kNumGlobalLayers * g_bytes) {
             return false;
         }
     } else {
         const size_t p_bytes = static_cast<size_t>(cur_pos) * (K >> 1);
         const size_t s_bytes = static_cast<size_t>(cur_pos) * (K >> 5) * sizeof(__half);
-        if (snap.global_k_q4.size() != ModelConfig::kNumGlobalLayers * p_bytes ||
-            snap.global_k_qs.size() != ModelConfig::kNumGlobalLayers * s_bytes ||
-            snap.global_k_qo.size() != ModelConfig::kNumGlobalLayers * s_bytes ||
-            snap.global_v_q4.size() != ModelConfig::kNumGlobalLayers * p_bytes ||
-            snap.global_v_qs.size() != ModelConfig::kNumGlobalLayers * s_bytes ||
-            snap.global_v_qo.size() != ModelConfig::kNumGlobalLayers * s_bytes) {
+        if (snap.global_k_q4.size() != copies * ModelConfig::kNumGlobalLayers * p_bytes ||
+            snap.global_k_qs.size() != copies * ModelConfig::kNumGlobalLayers * s_bytes ||
+            snap.global_k_qo.size() != copies * ModelConfig::kNumGlobalLayers * s_bytes ||
+            snap.global_v_q4.size() != copies * ModelConfig::kNumGlobalLayers * p_bytes ||
+            snap.global_v_qs.size() != copies * ModelConfig::kNumGlobalLayers * s_bytes ||
+            snap.global_v_qo.size() != copies * ModelConfig::kNumGlobalLayers * s_bytes) {
             return false;
         }
     }
@@ -532,28 +547,30 @@ bool Engine::restore_state(const EngineStateSnapshot & snap) {
     auto upload_device = [&](int d) {
         HIP_CHECK_THROW(hipSetDevice(d));
         auto & st = sc_[d].stager;
+        const int local_base = (copies - 1) * (1 - d) * ModelConfig::kNumLocalLayers;
+        const int global_base = (copies - 1) * (1 - d) * ModelConfig::kNumGlobalLayers;
         auto   sm = sc_[d].stream;
         for (int i = 0; i < ModelConfig::kNumLocalLayers; ++i) {
-            st.upload(sm, sc_[d].k_local_f16[i], snap.local_k.data() + i * local_bytes_per_layer, local_bytes_per_layer);
-            st.upload(sm, sc_[d].v_local_f16[i], snap.local_v.data() + i * local_bytes_per_layer, local_bytes_per_layer);
+            st.upload(sm, sc_[d].k_local_f16[i], snap.local_k.data() + (local_base + i) * local_bytes_per_layer, local_bytes_per_layer);
+            st.upload(sm, sc_[d].v_local_f16[i], snap.local_v.data() + (local_base + i) * local_bytes_per_layer, local_bytes_per_layer);
         }
 
         if (cfg_.kv_mode == KvCacheMode::FP16) {
             const size_t g_bytes = static_cast<size_t>(cur_pos) * K * sizeof(__half);
             for (int i = 0; i < ModelConfig::kNumGlobalLayers; ++i) {
-                st.upload(sm, sc_[d].k_global_f16[i], snap.global_k_f16.data() + i * g_bytes, g_bytes);
-                st.upload(sm, sc_[d].v_global_f16[i], snap.global_v_f16.data() + i * g_bytes, g_bytes);
+                st.upload(sm, sc_[d].k_global_f16[i], snap.global_k_f16.data() + (global_base + i) * g_bytes, g_bytes);
+                st.upload(sm, sc_[d].v_global_f16[i], snap.global_v_f16.data() + (global_base + i) * g_bytes, g_bytes);
             }
         } else {
             const size_t p_bytes = static_cast<size_t>(cur_pos) * (K >> 1);
             const size_t s_bytes = static_cast<size_t>(cur_pos) * (K >> 5) * sizeof(__half);
             for (int i = 0; i < ModelConfig::kNumGlobalLayers; ++i) {
-                st.upload(sm, sc_[d].k_global_q4[i], snap.global_k_q4.data() + i * p_bytes, p_bytes);
-                st.upload(sm, sc_[d].k_global_qs[i], snap.global_k_qs.data() + i * s_bytes, s_bytes);
-                st.upload(sm, sc_[d].k_global_qo[i], snap.global_k_qo.data() + i * s_bytes, s_bytes);
-                st.upload(sm, sc_[d].v_global_q4[i], snap.global_v_q4.data() + i * p_bytes, p_bytes);
-                st.upload(sm, sc_[d].v_global_qs[i], snap.global_v_qs.data() + i * s_bytes, s_bytes);
-                st.upload(sm, sc_[d].v_global_qo[i], snap.global_v_qo.data() + i * s_bytes, s_bytes);
+                st.upload(sm, sc_[d].k_global_q4[i], snap.global_k_q4.data() + (global_base + i) * p_bytes, p_bytes);
+                st.upload(sm, sc_[d].k_global_qs[i], snap.global_k_qs.data() + (global_base + i) * s_bytes, s_bytes);
+                st.upload(sm, sc_[d].k_global_qo[i], snap.global_k_qo.data() + (global_base + i) * s_bytes, s_bytes);
+                st.upload(sm, sc_[d].v_global_q4[i], snap.global_v_q4.data() + (global_base + i) * p_bytes, p_bytes);
+                st.upload(sm, sc_[d].v_global_qs[i], snap.global_v_qs.data() + (global_base + i) * s_bytes, s_bytes);
+                st.upload(sm, sc_[d].v_global_qo[i], snap.global_v_qo.data() + (global_base + i) * s_bytes, s_bytes);
             }
         }
 
@@ -752,6 +769,10 @@ void Engine::build_forward(int dev, int32_t batch, bool compute_logits, bool use
     }
     uint32_t seq_off = 1;
 
+    const char * grouped = std::getenv("MUSE_VERIFY_GROUPED");
+    const bool group_verify = batch == 4 && all_logits && capture_taps &&
+                              (!grouped || std::strcmp(grouped, "0") != 0);
+
     // 2. 52 dense transformer layers
     for (int i = 0; i < ModelConfig::kNumLayers; ++i) {
         if (capture_taps && dev == 1 && dflash_enabled_) {
@@ -788,10 +809,16 @@ void Engine::build_forward(int dev, int32_t batch, bool compute_logits, bool use
         launch_rmsnorm_act_i8(s.x_res, lw.attn_norm, nullptr, s.act_h, H, meta_.rms_eps, batch, s.stream);
 
         // Q, K, V, Gate projections
-        launch_fq4_gemm_f32(lw.wq,    s.act_h, s.q_buf,    A, H, batch, s.stream);
-        launch_fq4_gemm_f32(lw.wk,    s.act_h, s.k_buf,    ModelConfig::kKvDim, H, batch, s.stream);
-        launch_fq4_gemm_f32(lw.wv,    s.act_h, s.v_buf,    ModelConfig::kKvDim, H, batch, s.stream);
-        launch_fq4_gemm_f32(lw.wgate, s.act_h, s.gate_buf, A, H, batch, s.stream);
+        if (group_verify) {
+            launch_verify_projections(s.act_h, H,
+                {lw.wq, lw.wgate, s.q_buf, s.gate_buf, A},
+                {lw.wk, lw.wv, s.k_buf, s.v_buf, ModelConfig::kKvDim}, s.stream);
+        } else {
+            launch_fq4_gemm_f32(lw.wq,    s.act_h, s.q_buf,    A, H, batch, s.stream);
+            launch_fq4_gemm_f32(lw.wk,    s.act_h, s.k_buf,    ModelConfig::kKvDim, H, batch, s.stream);
+            launch_fq4_gemm_f32(lw.wv,    s.act_h, s.v_buf,    ModelConfig::kKvDim, H, batch, s.stream);
+            launch_fq4_gemm_f32(lw.wgate, s.act_h, s.gate_buf, A, H, batch, s.stream);
+        }
 
         // QK-norm + rotate_half RoPE (local only) + KV cache store
         launch_glimmer_attn_prep(s.q_buf, s.k_buf, s.v_buf, lw.attn_q_norm, lw.attn_k_norm,
@@ -836,8 +863,13 @@ void Engine::build_forward(int dev, int32_t batch, bool compute_logits, bool use
 
         // Pre-FFN RMSNorm + SwiGLU FFN -> AllReduce sum -> Post-RMSNorm(1e-8) + residual
         launch_rmsnorm_act_i8(s.x_res, lw.ffn_norm, nullptr, s.act_h, H, meta_.rms_eps, batch, s.stream);
-        launch_fq4_gemm_f32(lw.ffn_gate, s.act_h, s.ffn_g_buf, F, H, batch, s.stream);
-        launch_fq4_gemm_f32(lw.ffn_up,   s.act_h, s.ffn_u_buf, F, H, batch, s.stream);
+        if (group_verify) {
+            launch_verify_projections(s.act_h, H,
+                {lw.ffn_gate, lw.ffn_up, s.ffn_g_buf, s.ffn_u_buf, F}, {}, s.stream);
+        } else {
+            launch_fq4_gemm_f32(lw.ffn_gate, s.act_h, s.ffn_g_buf, F, H, batch, s.stream);
+            launch_fq4_gemm_f32(lw.ffn_up,   s.act_h, s.ffn_u_buf, F, H, batch, s.stream);
+        }
         launch_swiglu_act_i8(s.ffn_g_buf, s.ffn_u_buf, s.act_ffn, F, batch, s.stream);
         launch_fq4_gemm_f16(lw.ffn_down, s.act_ffn, s.local_f16, H, F, batch, s.stream);
         if (prof_prefill) HIP_CHECK(hipEventRecord(s.prof_ev[i].e_ffn, s.stream));
@@ -933,7 +965,7 @@ void Engine::check_ar_error() {
 
 void Engine::run_forward_step(const int32_t * tokens, int32_t pos_start, int32_t batch,
                               bool compute_logits, bool all_logits, bool capture_taps,
-                              const std::vector<PromptImageSpan> * images) {
+                              const std::vector<PromptImageSpan> * images, VerifyWait * wait) {
     const uint32_t seq_base = ar_seq_counter_;
     ar_seq_counter_ += 128;
 
@@ -945,6 +977,8 @@ void Engine::run_forward_step(const int32_t * tokens, int32_t pos_start, int32_t
         s.h_params->batch            = batch;
         s.h_params->ar_seq_base      = seq_base;
         s.h_params->ar_timeout_ticks = s.ar_timeout_ticks;
+        s.h_params->ar_wait_ticks = wait ? s.ar_wait_ticks : nullptr;
+        if (s.h_params->ar_wait_ticks) std::fill_n(s.ar_wait_ticks, 128, uint64_t{0});
         HIP_CHECK(hipMemcpyAsync(s.d_params, s.h_params, sizeof(StepParams), hipMemcpyHostToDevice, s.stream));
     }
 
@@ -973,7 +1007,24 @@ void Engine::run_forward_step(const int32_t * tokens, int32_t pos_start, int32_t
 
     for (int d = 0; d < 2; ++d) {
         HIP_CHECK(hipSetDevice(d));
+        // Sequential host waits overlap GPU execution and are included in verify time.
+        auto start = std::chrono::steady_clock::now();
         HIP_CHECK(hipStreamSynchronize(sc_[d].stream));
+        if (wait) wait->host[d] += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        auto & s = sc_[d];
+        if (wait && s.ar_wait_ticks) {
+            uint64_t ticks = 0;
+            for (int i = 0; i < 128; ++i) ticks += s.ar_wait_ticks[i];
+            // ar_timeout_ticks represents 10 seconds of the same GPU wall clock.
+            wait->peer[d] += ticks * 10000.0 / s.ar_timeout_ticks;
+            // Sequence 1 is the first attention reduction, then FFN, etc.
+            uint64_t global_ticks = 0;
+            for (int i = 0; i < ModelConfig::kNumLayers; ++i)
+                if (ModelConfig::is_global_layer(i)) global_ticks += s.ar_wait_ticks[1 + 2*i];
+            wait->global_attn[d] += global_ticks * 10000.0 / s.ar_timeout_ticks;
+        }
+        s.h_params->ar_wait_ticks = nullptr;
     }
     check_ar_error();
 
@@ -1002,6 +1053,43 @@ void Engine::run_forward_step(const int32_t * tokens, int32_t pos_start, int32_t
             std::fflush(stdout);
         }
     }
+}
+
+// Capture the two independent streams together. Cross-device synchronization
+// stays inside the broadcast/AR kernels. StepParams is refreshed before replay.
+void Engine::dispatch_dflash(int slot, const std::function<void()> & enqueue) {
+    const char * enabled = std::getenv("MUSE_DF_GRAPH");
+    if (!cfg_.use_graphs || slot < 0 || slot > 4 || !enabled || std::strcmp(enabled, "1") != 0 ||
+        std::getenv("MUSE_FAULT_INJECT_AR")) {
+        enqueue();
+        return;
+    }
+    if (!sc_[0].df_exec[slot]) {
+        for (int d = 0; d < 2; ++d) {
+            HIP_CHECK(hipSetDevice(d));
+            HIP_CHECK(hipStreamBeginCapture(sc_[d].stream, hipStreamCaptureModeRelaxed));
+        }
+        enqueue();
+        for (int d = 0; d < 2; ++d) {
+            HIP_CHECK(hipSetDevice(d));
+            hipGraph_t graph = nullptr;
+            HIP_CHECK(hipStreamEndCapture(sc_[d].stream, &graph));
+            HIP_CHECK(hipGraphInstantiate(&sc_[d].df_exec[slot], graph, nullptr, nullptr, 0));
+            HIP_CHECK(hipGraphDestroy(graph));
+        }
+    }
+    for (int d = 0; d < 2; ++d) {
+        HIP_CHECK(hipSetDevice(d));
+        HIP_CHECK(hipGraphLaunch(sc_[d].df_exec[slot], sc_[d].stream));
+    }
+}
+
+static bool group_dflash(int batch) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("MUSE_DF_GROUPED");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled && batch == 4;
 }
 
 void Engine::run_dflash_inject(int32_t pos_start, int32_t batch) {
@@ -1020,30 +1108,37 @@ void Engine::run_dflash_inject(int32_t pos_start, int32_t batch) {
         HIP_CHECK(hipMemcpyAsync(sc_[d].d_params, sc_[d].h_params, sizeof(StepParams), hipMemcpyHostToDevice, sc_[d].stream));
     }
 
-    HIP_CHECK(hipSetDevice(1));
-    launch_quantize_act_i8(sc_[1].df_taps, sc_[1].df_taps_act, 5 * H, batch, sc_[1].stream);
-    launch_fq4_gemm_f32(df_weights_[1].fc, sc_[1].df_taps_act, sc_[1].df_ctx_h, H, 5 * H, batch, sc_[1].stream);
-    launch_rmsnorm_f32(sc_[1].df_ctx_h, df_weights_[1].hidden_norm, sc_[1].df_ctx_h, H, meta_.rms_eps, batch, sc_[1].stream);
-    launch_bcast_send_f16(sc_[1].df_ctx_h, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                          sc_[1].d_params, 1, batch * H, sc_[1].stream);
+    dispatch_dflash(batch, [&] {
+        HIP_CHECK(hipSetDevice(1));
+        launch_quantize_act_i8(sc_[1].df_taps, sc_[1].df_taps_act, 5 * H, batch, sc_[1].stream);
+        launch_fq4_gemm_f32(df_weights_[1].fc, sc_[1].df_taps_act, sc_[1].df_ctx_h, H, 5 * H, batch, sc_[1].stream);
+        launch_rmsnorm_f32(sc_[1].df_ctx_h, df_weights_[1].hidden_norm, sc_[1].df_ctx_h, H, meta_.rms_eps, batch, sc_[1].stream);
+        launch_bcast_send_f16(sc_[1].df_ctx_h, sc_[1].bcast_mapped, sc_[1].bcast_flag,
+                              sc_[1].d_params, 1, batch * H, sc_[1].stream);
 
-    HIP_CHECK(hipSetDevice(0));
-    launch_bcast_recv_f16(sc_[0].df_ctx_h, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                          sc_[0].ar_error, sc_[0].d_params, 1, batch * H, sc_[0].stream);
+        HIP_CHECK(hipSetDevice(0));
+        launch_bcast_recv_f16(sc_[0].df_ctx_h, sc_[1].bcast_mapped, sc_[1].bcast_flag,
+                              sc_[0].ar_error, sc_[0].d_params, 1, batch * H, sc_[0].stream);
 
-    for (int d = 0; d < 2; ++d) {
-        HIP_CHECK(hipSetDevice(d));
-        auto & s = sc_[d];
-        const int32_t dkv = plan_.df_kv_heads[d] * ModelConfig::kHeadDim;
-        launch_quantize_act_i8(s.df_ctx_h, s.act_h, H, batch, s.stream);
-        for (int l = 0; l < ModelConfig::kDflashNumLayers; ++l) {
-            const auto & lw = df_weights_[d].layers[l];
-            launch_fq4_gemm_f32(lw.wk, s.act_h, s.df_k, dkv, H, batch, s.stream);
-            launch_fq4_gemm_f32(lw.wv, s.act_h, s.df_v, dkv, H, batch, s.stream);
-            launch_dflash2_kv_store_ring(s.df_k, s.df_v, lw.k_norm, s.df_k_ring[l], s.df_v_ring[l],
-                                         plan_.df_kv_heads[d], meta_.rms_eps, pos_start, batch, s.stream);
+        for (int d = 0; d < 2; ++d) {
+            HIP_CHECK(hipSetDevice(d));
+            auto & s = sc_[d];
+            const int32_t dkv = plan_.df_kv_heads[d] * ModelConfig::kHeadDim;
+            launch_quantize_act_i8(s.df_ctx_h, s.act_h, H, batch, s.stream);
+            for (int l = 0; l < ModelConfig::kDflashNumLayers; ++l) {
+                const auto & lw = df_weights_[d].layers[l];
+                if (group_dflash(batch)) {
+                    launch_verify_projections(s.act_h, H,
+                        {lw.wk, lw.wv, s.df_k, s.df_v, dkv}, {}, s.stream);
+                } else {
+                    launch_fq4_gemm_f32(lw.wk, s.act_h, s.df_k, dkv, H, batch, s.stream);
+                    launch_fq4_gemm_f32(lw.wv, s.act_h, s.df_v, dkv, H, batch, s.stream);
+                }
+                launch_dflash2_kv_store_ring(s.df_k, s.df_v, lw.k_norm, s.df_k_ring[l], s.df_v_ring[l],
+                                             plan_.df_kv_heads[d], meta_.rms_eps, s.d_params, batch, s.stream);
+            }
         }
-    }
+    });
     for (int d = 0; d < 2; ++d) {
         HIP_CHECK(hipSetDevice(d));
         HIP_CHECK(hipStreamSynchronize(sc_[d].stream));
@@ -1077,7 +1172,8 @@ void Engine::run_dflash_inject(int32_t pos_start, int32_t batch) {
     }
 }
 
-void Engine::run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft, std::vector<int32_t> & out_drafts) {
+void Engine::run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft, std::vector<int32_t> & out_drafts,
+                              DraftProposal * proposals, double temperature, std::mt19937_64 & rng) {
     out_drafts.clear();
     if (!dflash_enabled_ || n_draft <= 0) return;
     const int32_t bs = std::min<int32_t>(ModelConfig::kDflashBlockSize, n_draft + 1);
@@ -1099,88 +1195,101 @@ void Engine::run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft,
         HIP_CHECK(hipMemcpyAsync(sc_[d].d_params, sc_[d].h_params, sizeof(StepParams), hipMemcpyHostToDevice, sc_[d].stream));
     }
 
-    // 1. Target embed_tokens + embd_norm -> broadcast to GPU 0
-    HIP_CHECK(hipSetDevice(1));
-    launch_embed_lookup_fq4(weights_[1].embd_packed, weights_[1].embd_scale, weights_[1].embd_off,
-                            nullptr, sc_[1].d_params, H, bs, sc_[1].ar_sum, sc_[1].stream);
-    launch_rmsnorm_unit(sc_[1].ar_sum, sc_[1].df_x, H, meta_.rms_eps, bs, sc_[1].stream);
-    launch_bcast_send_f16(sc_[1].df_x, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                          sc_[1].d_params, 1, bs * H, sc_[1].stream);
+    dispatch_dflash(bs == 4 ? 0 : -1, [&] {
+        // 1. Target embed_tokens + embd_norm -> broadcast to GPU 0
+        HIP_CHECK(hipSetDevice(1));
+        launch_embed_lookup_fq4(weights_[1].embd_packed, weights_[1].embd_scale, weights_[1].embd_off,
+                                nullptr, sc_[1].d_params, H, bs, sc_[1].ar_sum, sc_[1].stream);
+        launch_rmsnorm_unit(sc_[1].ar_sum, sc_[1].df_x, H, meta_.rms_eps, bs, sc_[1].stream);
+        launch_bcast_send_f16(sc_[1].df_x, sc_[1].bcast_mapped, sc_[1].bcast_flag,
+                              sc_[1].d_params, 1, bs * H, sc_[1].stream);
 
-    HIP_CHECK(hipSetDevice(0));
-    launch_bcast_recv_f16(sc_[0].df_x, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                          sc_[0].ar_error, sc_[0].d_params, 1, bs * H, sc_[0].stream);
+        HIP_CHECK(hipSetDevice(0));
+        launch_bcast_recv_f16(sc_[0].df_x, sc_[1].bcast_mapped, sc_[1].bcast_flag,
+                              sc_[0].ar_error, sc_[0].d_params, 1, bs * H, sc_[0].stream);
 
-    // 2. 5 DFlash-2 layers (5:3 KV split = 20:12 Q split, exact 62.5:37.5!)
-    uint32_t seq_off = 1;
-    for (int l = 0; l < ModelConfig::kDflashNumLayers; ++l) {
-        const uint32_t ar_attn = seq_off++;
-        const uint32_t ar_ffn  = seq_off++;
+        // 2. 5 DFlash-2 layers (5:3 KV split = 20:12 Q split, exact 62.5:37.5!)
+        uint32_t seq_off = 1;
+        for (int l = 0; l < ModelConfig::kDflashNumLayers; ++l) {
+            const uint32_t ar_attn = seq_off++;
+            const uint32_t ar_ffn  = seq_off++;
+            for (int d = 0; d < 2; ++d) {
+                HIP_CHECK(hipSetDevice(d));
+                auto & s = sc_[d];
+                const auto & lw = df_weights_[d].layers[l];
+                const int peer = 1 - d;
+                const int32_t kv_loc = plan_.df_kv_heads[d];
+                const int32_t q_loc  = kv_loc * 4;
+                const int32_t dkv    = kv_loc * ModelConfig::kHeadDim;
+                const int32_t dq     = q_loc * ModelConfig::kHeadDim;
+                const int32_t F      = plan_.ffn_dim[d];
+
+                // Attn sublayer
+                launch_rmsnorm_f32(s.df_x, lw.input_ln, s.norm_f32, H, meta_.rms_eps, bs, s.stream);
+                launch_bf16_gemm_f32(lw.attn_conv_proj.data, s.norm_f32, s.df_conv_dyn, lw.attn_conv_proj.rows, H, bs, s.stream);
+                launch_dflash2_conv(s.norm_f32, s.df_conv_dyn, lw.attn_conv_base, s.df_tmp, H, bs, 2, 16, 0, s.stream);
+                launch_quantize_act_i8(s.df_tmp, s.act_h, H, bs, s.stream);
+                if (group_dflash(bs)) {
+                    launch_verify_projections(s.act_h, H,
+                        {lw.wq, nullptr, s.df_q, nullptr, dq},
+                        {lw.wk, lw.wv, s.df_k, s.df_v, dkv}, s.stream);
+                } else {
+                    launch_fq4_gemm_f32(lw.wq, s.act_h, s.df_q, dq, H, bs, s.stream);
+                    launch_fq4_gemm_f32(lw.wk, s.act_h, s.df_k, dkv, H, bs, s.stream);
+                    launch_fq4_gemm_f32(lw.wv, s.act_h, s.df_v, dkv, H, bs, s.stream);
+                }
+                launch_dflash2_attn_prep(s.df_q, s.df_k, s.df_v, lw.q_norm, lw.k_norm,
+                                         s.df_q, s.df_k_blk, s.df_v_blk, q_loc, kv_loc, meta_.rms_eps, s.d_params, bs, s.stream);
+                launch_dflash2_block_attn(s.df_q, s.df_k_ring[l], s.df_v_ring[l], s.df_k_blk, s.df_v_blk,
+                                          s.df_attn_out, q_loc, kv_loc, s.d_params, bs, s.stream);
+                launch_quantize_act_i8(s.df_attn_out, s.act_o, dq, bs, s.stream);
+                launch_fq4_gemm_f16(lw.wo, s.act_o, s.local_f16, H, dq, bs, s.stream);
+                launch_ar_sum_f16(s.ar_sum, s.local_f16, sc_[d].ar_mapped_f16, sc_[peer].ar_mapped_f16,
+                                  sc_[d].ar_flag, sc_[peer].ar_flag, sc_[d].ar_error, s.d_params, ar_attn, bs * H, s.stream);
+                launch_dflash2_conv(s.ar_sum, s.df_conv_dyn, lw.attn_conv_base, s.df_tmp, H, bs, 2, 16, 1, s.stream);
+                launch_residual_add_f32(s.df_x, s.df_tmp, bs * H, s.stream);
+
+                // MLP sublayer
+                launch_rmsnorm_f32(s.df_x, lw.post_ln, s.norm_f32, H, meta_.rms_eps, bs, s.stream);
+                launch_bf16_gemm_f32(lw.mlp_conv_proj.data, s.norm_f32, s.df_conv_dyn, lw.mlp_conv_proj.rows, H, bs, s.stream);
+                launch_dflash2_conv(s.norm_f32, s.df_conv_dyn, lw.mlp_conv_base, s.df_tmp, H, bs, 2, 16, 0, s.stream);
+                launch_quantize_act_i8(s.df_tmp, s.act_h, H, bs, s.stream);
+                if (group_dflash(bs)) {
+                    launch_verify_projections(s.act_h, H,
+                        {lw.ffn_gate, lw.ffn_up, s.ffn_g_buf, s.ffn_u_buf, F}, {}, s.stream);
+                } else {
+                    launch_fq4_gemm_f32(lw.ffn_gate, s.act_h, s.ffn_g_buf, F, H, bs, s.stream);
+                    launch_fq4_gemm_f32(lw.ffn_up,   s.act_h, s.ffn_u_buf, F, H, bs, s.stream);
+                }
+                launch_swiglu_act_i8(s.ffn_g_buf, s.ffn_u_buf, s.act_ffn, F, bs, s.stream);
+                launch_fq4_gemm_f16(lw.ffn_down, s.act_ffn, s.local_f16, H, F, bs, s.stream);
+                launch_ar_sum_f16(s.ar_sum, s.local_f16, sc_[d].ar_mapped_f16, sc_[peer].ar_mapped_f16,
+                                  sc_[d].ar_flag, sc_[peer].ar_flag, sc_[d].ar_error, s.d_params, ar_ffn, bs * H, s.stream);
+                launch_dflash2_conv(s.ar_sum, s.df_conv_dyn, lw.mlp_conv_base, s.df_tmp, H, bs, 2, 16, 1, s.stream);
+                launch_residual_add_f32(s.df_x, s.df_tmp, bs * H, s.stream);
+            }
+        }
+
+        // 3. Final norm + shared target lm_head (NO scale, NO softcap!) -> top-16 per row
         for (int d = 0; d < 2; ++d) {
             HIP_CHECK(hipSetDevice(d));
             auto & s = sc_[d];
-            const auto & lw = df_weights_[d].layers[l];
-            const int peer = 1 - d;
-            const int32_t kv_loc = plan_.df_kv_heads[d];
-            const int32_t q_loc  = kv_loc * 4;
-            const int32_t dkv    = kv_loc * ModelConfig::kHeadDim;
-            const int32_t dq     = q_loc * ModelConfig::kHeadDim;
-            const int32_t F      = plan_.ffn_dim[d];
-
-            // Attn sublayer
-            launch_rmsnorm_f32(s.df_x, lw.input_ln, s.norm_f32, H, meta_.rms_eps, bs, s.stream);
-            launch_bf16_gemm_f32(lw.attn_conv_proj.data, s.norm_f32, s.df_conv_dyn, lw.attn_conv_proj.rows, H, bs, s.stream);
-            launch_dflash2_conv(s.norm_f32, s.df_conv_dyn, lw.attn_conv_base, s.df_tmp, H, bs, 2, 16, 0, s.stream);
-            launch_quantize_act_i8(s.df_tmp, s.act_h, H, bs, s.stream);
-            launch_fq4_gemm_f32(lw.wq, s.act_h, s.df_q, dq, H, bs, s.stream);
-            launch_fq4_gemm_f32(lw.wk, s.act_h, s.df_k, dkv, H, bs, s.stream);
-            launch_fq4_gemm_f32(lw.wv, s.act_h, s.df_v, dkv, H, bs, s.stream);
-            launch_dflash2_attn_prep(s.df_q, s.df_k, s.df_v, lw.q_norm, lw.k_norm,
-                                     s.df_q, s.df_k_blk, s.df_v_blk, q_loc, kv_loc, meta_.rms_eps, pos0, bs, s.stream);
-            launch_dflash2_block_attn(s.df_q, s.df_k_ring[l], s.df_v_ring[l], s.df_k_blk, s.df_v_blk,
-                                      s.df_attn_out, q_loc, kv_loc, pos0, bs, s.stream);
-            launch_quantize_act_i8(s.df_attn_out, s.act_o, dq, bs, s.stream);
-            launch_fq4_gemm_f16(lw.wo, s.act_o, s.local_f16, H, dq, bs, s.stream);
-            launch_ar_sum_f16(s.ar_sum, s.local_f16, sc_[d].ar_mapped_f16, sc_[peer].ar_mapped_f16,
-                              sc_[d].ar_flag, sc_[peer].ar_flag, sc_[d].ar_error, s.d_params, ar_attn, bs * H, s.stream);
-            launch_dflash2_conv(s.ar_sum, s.df_conv_dyn, lw.attn_conv_base, s.df_tmp, H, bs, 2, 16, 1, s.stream);
-            launch_residual_add_f32(s.df_x, s.df_tmp, bs * H, s.stream);
-
-            // MLP sublayer
-            launch_rmsnorm_f32(s.df_x, lw.post_ln, s.norm_f32, H, meta_.rms_eps, bs, s.stream);
-            launch_bf16_gemm_f32(lw.mlp_conv_proj.data, s.norm_f32, s.df_conv_dyn, lw.mlp_conv_proj.rows, H, bs, s.stream);
-            launch_dflash2_conv(s.norm_f32, s.df_conv_dyn, lw.mlp_conv_base, s.df_tmp, H, bs, 2, 16, 0, s.stream);
-            launch_quantize_act_i8(s.df_tmp, s.act_h, H, bs, s.stream);
-            launch_fq4_gemm_f32(lw.ffn_gate, s.act_h, s.ffn_g_buf, F, H, bs, s.stream);
-            launch_fq4_gemm_f32(lw.ffn_up,   s.act_h, s.ffn_u_buf, F, H, bs, s.stream);
-            launch_swiglu_act_i8(s.ffn_g_buf, s.ffn_u_buf, s.act_ffn, F, bs, s.stream);
-            launch_fq4_gemm_f16(lw.ffn_down, s.act_ffn, s.local_f16, H, F, bs, s.stream);
-            launch_ar_sum_f16(s.ar_sum, s.local_f16, sc_[d].ar_mapped_f16, sc_[peer].ar_mapped_f16,
-                              sc_[d].ar_flag, sc_[peer].ar_flag, sc_[d].ar_error, s.d_params, ar_ffn, bs * H, s.stream);
-            launch_dflash2_conv(s.ar_sum, s.df_conv_dyn, lw.mlp_conv_base, s.df_tmp, H, bs, 2, 16, 1, s.stream);
-            launch_residual_add_f32(s.df_x, s.df_tmp, bs * H, s.stream);
+            const int32_t V = plan_.vocab_dim[d];
+            launch_rmsnorm_act_i8(s.df_x, df_weights_[d].final_norm, (d == 1 ? s.df_h_final : nullptr),
+                                  s.act_h, H, meta_.rms_eps, bs, s.stream);
+            launch_fq4_gemm_f32(weights_[d].lm_head, s.act_h, s.logits, V, H, bs, s.stream);
+            launch_top16_rows(s.logits, s.d_top16, V, plan_.vocab_off(d), bs, s.stream);
+            HIP_CHECK(hipMemcpyAsync(s.h_top16, s.d_top16, static_cast<size_t>(bs) * sizeof(Top16Row), hipMemcpyDeviceToHost, s.stream));
+            if (d == 1) {
+                // Compute gate = sel_hidden_proj [256, H] @ df_h_final [bs, H] on GPU 1 (16 KB D2H instead of 426 KB!)
+                launch_bf16_gemm_f32(df_weights_[1].sel_hidden_proj.data, s.df_h_final, s.df_conv_dyn,
+                                     df_sel_.rank, H, bs, s.stream);
+                HIP_CHECK(hipMemcpyAsync(s.df_h_final_h, s.df_conv_dyn,
+                                         static_cast<size_t>(bs) * df_sel_.rank * sizeof(float),
+                                         hipMemcpyDeviceToHost, s.stream));
+            }
         }
-    }
-
-    // 3. Final norm + shared target lm_head (NO scale, NO softcap!) -> top-16 per row
-    for (int d = 0; d < 2; ++d) {
-        HIP_CHECK(hipSetDevice(d));
-        auto & s = sc_[d];
-        const int32_t V = plan_.vocab_dim[d];
-        launch_rmsnorm_act_i8(s.df_x, df_weights_[d].final_norm, (d == 1 ? s.df_h_final : nullptr),
-                              s.act_h, H, meta_.rms_eps, bs, s.stream);
-        launch_fq4_gemm_f32(weights_[d].lm_head, s.act_h, s.logits, V, H, bs, s.stream);
-        launch_top16_rows(s.logits, s.d_top16, V, plan_.vocab_off(d), bs, s.stream);
-        HIP_CHECK(hipMemcpyAsync(s.h_top16, s.d_top16, static_cast<size_t>(bs) * sizeof(Top16Row), hipMemcpyDeviceToHost, s.stream));
-        if (d == 1) {
-            // Compute gate = sel_hidden_proj [256, H] @ df_h_final [bs, H] on GPU 1 (16 KB D2H instead of 426 KB!)
-            launch_bf16_gemm_f32(df_weights_[1].sel_hidden_proj.data, s.df_h_final, s.df_conv_dyn,
-                                 df_sel_.rank, H, bs, s.stream);
-            HIP_CHECK(hipMemcpyAsync(s.df_h_final_h, s.df_conv_dyn,
-                                     static_cast<size_t>(bs) * df_sel_.rank * sizeof(float),
-                                     hipMemcpyDeviceToHost, s.stream));
-        }
-    }
+    });
     for (int d = 0; d < 2; ++d) {
         HIP_CHECK(hipSetDevice(d));
         HIP_CHECK(hipStreamSynchronize(sc_[d].stream));
@@ -1215,13 +1324,20 @@ void Engine::run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft,
 
         float best_sc = -1e38f;
         int32_t best_id = pool[0].id;
+        if (proposals) proposals[pos-1].entries.clear();
         for (int k = 0; k < K; ++k) {
             const int32_t cid = pool[k].id;
             const uint16_t * srow = df_sel_.next_cb_bf16.data() + static_cast<size_t>(cid) * R;
             float dot = 0.0f;
             for (int r = 0; r < R; ++r) dot += bf16_f(srow[r]) * cond[r];
             const float sc_val = pool[k].val + dot;
+            if (proposals && std::isfinite(sc_val)) proposals[pos-1].entries.push_back({cid, sc_val});
             if (sc_val > best_sc) { best_sc = sc_val; best_id = cid; }
+        }
+        if (proposals) {
+            auto & q = proposals[pos-1];
+            if (q.entries.empty()) q.entries.push_back({best_id, 0});
+            best_id = q.sample(temperature, rng);
         }
         out_drafts.push_back(best_id);
         prev_id = best_id;
@@ -1338,7 +1454,8 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
                                       GenTimings & timings,
                                       const std::vector<PromptImageSpan> * images,
                                       const std::function<void()> & on_prefill_done,
-                                      const std::function<bool()> & should_abort) {
+                                      const std::function<bool()> & should_abort,
+                                      const std::function<void()> & on_checkpoint) {
     timings = GenTimings{};
     timings.prompt_tokens = static_cast<int32_t>(prompt_ids.size());
     if (prompt_ids.empty() || max_new_tokens <= 0) return {};
@@ -1384,6 +1501,10 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
         }
     };
 
+    // Reuse the server snapshot callback only at complete text chunk boundaries.
+    const char * interval = std::getenv("MUSE_CACHE_INTERVAL");
+    const long stride = interval ? std::strtol(interval, nullptr, 10) : 0;
+    int32_t last_checkpoint = lcp;
     // Prefill remaining prompt in chunks up to cfg_.ubatch
     for (int32_t pos = lcp; pos < prefill_end; pos += cfg_.ubatch) {
         if (should_abort && should_abort()) {
@@ -1398,6 +1519,12 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
         if (use_df2) run_dflash_inject(pos, chunk);
         cached_tokens_.insert(cached_tokens_.end(), prompt_ids.begin() + pos, prompt_ids.begin() + pos + chunk);
         append_cached_marks(pos, static_cast<int32_t>(cached_tokens_.size()));
+        const int32_t end = pos + chunk;
+        if (stride > 0 && on_checkpoint && split_last_tok && prompt_marks.empty() &&
+            end - last_checkpoint >= stride && prefill_end - end >= cfg_.ubatch) {
+            on_checkpoint();
+            last_checkpoint = end;
+        }
     }
 
     if (split_last_tok) {
@@ -1435,6 +1562,14 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
     if (use_df2) {
         std::vector<int32_t> drafts;
         int32_t verify_toks[16];
+        DraftProposal proposals[ModelConfig::kDflashBlockSize];
+        const char * setting = std::getenv("MUSE_DRAFT_TEMP");
+        const double draft_temp = setting ? std::strtod(setting, nullptr) : 0;
+        const bool stochastic = sp.temperature > 0 && std::isfinite(draft_temp) && draft_temp > 0;
+        const bool prof = std::getenv("MUSE_PROFILE_DF2") != nullptr;
+        double draft_ms=0, verify_ms=0, sample_ms=0, emit_ms=0, inject_ms=0;
+        VerifyWait wait;
+        int steps = 0;
         while (static_cast<int32_t>(generated.size()) < max_new_tokens) {
             if (std::find(stop_ids.begin(), stop_ids.end(), next_tok) != stop_ids.end()) {
                 timings.stop_reason = StopReason::Stop;
@@ -1459,15 +1594,14 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
             const int32_t n_draft = std::min<int32_t>({ cfg_.dflash_draft,
                                                         max_new_tokens - static_cast<int32_t>(generated.size()),
                                                         ctx_rem });
-            const bool prof = (std::getenv("MUSE_PROFILE_DF2") != nullptr);
             auto tp0 = std::chrono::steady_clock::now();
-            run_dflash_draft(next_tok, cur_pos, n_draft, drafts);
+            run_dflash_draft(next_tok, cur_pos, n_draft, drafts, stochastic ? proposals : nullptr, draft_temp, rng);
             auto tp1 = std::chrono::steady_clock::now();
             const int32_t vlen = 1 + static_cast<int32_t>(drafts.size());
             verify_toks[0] = next_tok;
             for (int k = 0; k < static_cast<int32_t>(drafts.size()); ++k) verify_toks[1 + k] = drafts[k];
 
-            run_forward_step(verify_toks, cur_pos, vlen, true, true, true);
+            run_forward_step(verify_toks, cur_pos, vlen, true, true, true, nullptr, prof ? &wait : nullptr);
             auto tp2 = std::chrono::steady_clock::now();
             ++timings.verify_steps;
             timings.drafted_tokens += static_cast<int32_t>(drafts.size());
@@ -1487,8 +1621,8 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
                     }
                 }
             } else {
-                // Exact Leviathan rejection sampling for deterministic draft q(x) = 1_{x == d_k}:
-                //   Accept d_k with probability p_target(d_k); on reject, sample from p_target with d_k removed.
+                // A greedy proposal is a point mass. Stochastic proposals retain
+                // their full selector distribution for residual sampling.
                 std::vector<SampleCand> cands;
                 std::vector<double> probs;
                 std::uniform_real_distribution<double> udist(0.0, 1.0);
@@ -1506,19 +1640,24 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
                     }
                     if (k < static_cast<int32_t>(drafts.size())) {
                         const int32_t dk = drafts[k];
-                        double p_d = 0.0;
-                        size_t d_pos = cands.size();
-                        for (size_t i = 0; i < cands.size(); ++i) {
-                            if (cands[i].id == dk) { p_d = probs[i]; d_pos = i; break; }
-                        }
-                        if (p_d >= 1.0 - 1e-12 || udist(rng) < p_d) {
-                            ++n_acc;
-                            continue;
+                        if (stochastic) {
+                            if (proposals[k].accept(dk, cands, probs, udist(rng))) {
+                                ++n_acc;
+                                continue;
+                            }
+                        } else {
+                            double p_d = 0;
+                            for (size_t i = 0; i < cands.size(); ++i) {
+                                if (cands[i].id == dk) { p_d = probs[i]; probs[i] = 0; break; }
+                            }
+                            if (p_d >= 1.0 - 1e-12 || udist(rng) < p_d) {
+                                ++n_acc;
+                                continue;
+                            }
                         }
                         double rem = 0.0;
                         int32_t fallback_id = dk;
                         for (size_t i = 0; i < probs.size(); ++i) {
-                            if (i == d_pos) { probs[i] = 0.0; continue; }
                             if (probs[i] > 0.0) { rem += probs[i]; fallback_id = cands[i].id; }
                         }
                         if (rem <= 1e-15) { bonus_tok = dk; break; }
@@ -1543,6 +1682,7 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
                     }
                 }
             }
+            auto sampled = std::chrono::steady_clock::now();
             // Emit accepted draft tokens and determine exact committed length BEFORE updating cached_tokens_ / DFlash ring,
             // so tokens after a stop token or max_new_tokens never pollute cached_tokens_ and break ring_safe.
             bool stopped = false;
@@ -1573,22 +1713,27 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_ids,
             }
             timings.accepted_tokens += emit_acc;
             const int32_t commit = 1 + emit_acc;
+            auto emitted = std::chrono::steady_clock::now();
             run_dflash_inject(cur_pos, commit);
             auto tp3 = std::chrono::steady_clock::now();
             if (prof) {
-                static double sd=0, sv=0, si=0; static int sn=0;
-                sd += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
-                sv += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
-                si += std::chrono::duration<double, std::milli>(tp3 - tp2).count();
-                ++sn;
-                if (sn == 20 || sn == 40) {
-                    std::fprintf(stderr, "\n[PROF DF2 n=%d] draft=%.2f ms | verify=%.2f ms | inject=%.2f ms | total=%.2f ms/step\n",
-                                 sn, sd/sn, sv/sn, si/sn, (sd+sv+si)/sn);
-                }
+                auto ms = [](auto dt) { return std::chrono::duration<double, std::milli>(dt).count(); };
+                draft_ms += ms(tp1-tp0);
+                verify_ms += ms(tp2-tp1);
+                sample_ms += ms(sampled-tp2);
+                emit_ms += ms(emitted-sampled);
+                inject_ms += ms(tp3-emitted);
+                ++steps;
             }
             for (int k = 0; k < commit; ++k) cached_tokens_.push_back(verify_toks[k]);
             if (stopped) break;
             next_tok = bonus_tok;
+        }
+        if (prof && steps) {
+            std::fprintf(stderr, "\n[DF2 n=%d ms/step] draft=%.3f verify=%.3f sample=%.3f emit=%.3f inject=%.3f verify_host_wait0=%.3f verify_host_wait1=%.3f ar_peer0=%.3f ar_peer1=%.3f global_wait0=%.3f global_wait1=%.3f\n",
+                         steps, draft_ms/steps, verify_ms/steps, sample_ms/steps, emit_ms/steps,
+                         inject_ms/steps, wait.host[0]/steps, wait.host[1]/steps,
+                         wait.peer[0]/steps, wait.peer[1]/steps, wait.global_attn[0]/steps, wait.global_attn[1]/steps);
         }
     } else {
         for (int32_t step = 0; step < max_new_tokens; ++step) {

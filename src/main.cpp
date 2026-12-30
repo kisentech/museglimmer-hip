@@ -58,6 +58,7 @@ int main(int argc, char ** argv) {
     bool do_tok_stdin = false;
     bool no_graphs  = false;
     bool symmetric  = false;
+    uint64_t seed = 0;
     int32_t max_new = 128;
     int32_t ctx_len = 131072;
     int32_t ubatch  = 512;
@@ -105,6 +106,7 @@ int main(int argc, char ** argv) {
             scfg.default_reasoning_effort = effort;
         }
         else if (a == "--prompt" && i + 1 < argc) prompt_str = argv[++i];
+        else if (a == "--seed" && i + 1 < argc) seed = std::stoull(argv[++i]);
         else if (a == "--gen" && i + 1 < argc) max_new = std::stoi(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) {
             int32_t mt = std::stoi(argv[++i]);
@@ -190,6 +192,17 @@ int main(int argc, char ** argv) {
         plan.df_kv_heads[0] = 4; plan.df_kv_heads[1] = 4;
     }
 
+    if (const char * value = std::getenv("MUSE_FFN_GPU0")) {
+        char * end = nullptr;
+        const long rows = std::strtol(value, &end, 10);
+        if (symmetric || *end || rows < 11264 || rows > 13056 || rows % 256 != 0) {
+            std::fprintf(stderr, "MUSE_FFN_GPU0 requires a multiple of 256 in [11264,13056] without --symmetric\n");
+            return 1;
+        }
+        plan.ffn_dim[0] = static_cast<int32_t>(rows);
+        plan.ffn_dim[1] = museglimmer::ModelConfig::kIntermediateSize - plan.ffn_dim[0];
+    }
+
     museglimmer::EngineConfig ecfg;
     ecfg.max_ctx      = ctx_len;
     ecfg.use_graphs   = !no_graphs;
@@ -243,6 +256,7 @@ int main(int argc, char ** argv) {
 
     auto ids = tok.encode(full_prompt, true);
     museglimmer::SamplingParams sp;
+    sp.seed = seed;
     sp.temperature = temp;
     sp.top_p       = top_p;
     sp.top_k       = top_k;

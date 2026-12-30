@@ -68,12 +68,12 @@ __global__ void k_dflash2_attn_prep(const float * __restrict__ q_in,
                                     __half * __restrict__ k_out,
                                     __half * __restrict__ v_out,
                                     int32_t n_head_local, int32_t n_kv_local,
-                                    float eps, int32_t pos_start) {
+                                    float eps, const StepParams * params) {
     constexpr int HD = 128;
     const int bt   = blockIdx.y;
     const int h    = blockIdx.x;
     const int lane = threadIdx.x;
-    const int pos  = pos_start + bt;
+    const int pos  = params->pos_start + bt;
     const int d0 = lane, d1 = lane + 32, d2 = lane + 64, d3 = lane + 96;
 
     const float f0 = powf(ModelConfig::kRopeThetaLocal, -static_cast<float>(2 * d0) / 128.0f);
@@ -118,12 +118,12 @@ __global__ void k_dflash2_kv_store_ring(const float * __restrict__ k_in,
                                         const float * __restrict__ k_norm_w,
                                         __half * __restrict__ k_ring,
                                         __half * __restrict__ v_ring,
-                                        int32_t n_kv_local, float eps, int32_t pos_start) {
+                                        int32_t n_kv_local, float eps, const StepParams * params) {
     constexpr int HD = 128;
     const int bt   = blockIdx.y;
     const int kv_h = blockIdx.x;
     const int lane = threadIdx.x;
-    const int pos  = pos_start + bt;
+    const int pos  = params->pos_start + bt;
     const int slot = pos % ModelConfig::kSlidingWindow;
     const int d0 = lane, d1 = lane + 32, d2 = lane + 64, d3 = lane + 96;
 
@@ -161,7 +161,7 @@ __global__ void k_dflash2_block_attn(const float * __restrict__ q_blk,
                                      const __half * __restrict__ v_blk,
                                      float * __restrict__ out,
                                      int32_t n_head_local, int32_t n_kv_local,
-                                     int32_t pos0, int32_t block_size) {
+                                     const StepParams * params, int32_t block_size) {
     constexpr int   HD    = 128;
     constexpr float SCALE = ModelConfig::kAttnScale;
     constexpr float LOG2E = 1.4426950408889634f;
@@ -182,8 +182,11 @@ __global__ void k_dflash2_block_attn(const float * __restrict__ q_blk,
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     const size_t kv_stride = static_cast<size_t>(n_kv_local) * HD;
+    const int pos0 = params->pos_start;
     const int ctx_lo = max(0, (pos0 + qt) - (ModelConfig::kSlidingWindow - 1));
     // 1. Attend to cached context [ctx_lo .. pos0 - 1]
+    // Overlap independent ring loads without reordering the online softmax.
+#pragma unroll 8
     for (int p = ctx_lo; p < pos0; ++p) {
         const int slot = p % ModelConfig::kSlidingWindow;
         const size_t off = static_cast<size_t>(slot) * kv_stride + kv_h * HD;
@@ -363,18 +366,18 @@ void launch_dflash2_attn_prep(const float * q_in, const float * k_in, const floa
                               const float * q_norm_w, const float * k_norm_w,
                               float * q_out, __half * k_out, __half * v_out,
                               int32_t n_head_local, int32_t n_kv_local, float eps,
-                              int32_t pos_start, int32_t batch, hipStream_t stream) {
+                              const StepParams * params, int32_t batch, hipStream_t stream) {
     dim3 grid(n_head_local + 2 * n_kv_local, batch);
-    k_dflash2_attn_prep<<<grid, 32, 0, stream>>>(q_in, k_in, v_in, q_norm_w, k_norm_w, q_out, k_out, v_out, n_head_local, n_kv_local, eps, pos_start);
+    k_dflash2_attn_prep<<<grid, 32, 0, stream>>>(q_in, k_in, v_in, q_norm_w, k_norm_w, q_out, k_out, v_out, n_head_local, n_kv_local, eps, params);
 }
 
 void launch_dflash2_kv_store_ring(const float * k_in, const float * v_in,
                                   const float * k_norm_w,
                                   __half * k_ring, __half * v_ring,
                                   int32_t n_kv_local, float eps,
-                                  int32_t pos_start, int32_t batch, hipStream_t stream) {
+                                  const StepParams * params, int32_t batch, hipStream_t stream) {
     dim3 grid(n_kv_local, batch);
-    k_dflash2_kv_store_ring<<<grid, 32, 0, stream>>>(k_in, v_in, k_norm_w, k_ring, v_ring, n_kv_local, eps, pos_start);
+    k_dflash2_kv_store_ring<<<grid, 32, 0, stream>>>(k_in, v_in, k_norm_w, k_ring, v_ring, n_kv_local, eps, params);
 }
 
 void launch_dflash2_block_attn(const float * q_blk,
@@ -382,9 +385,9 @@ void launch_dflash2_block_attn(const float * q_blk,
                                const __half * k_blk, const __half * v_blk,
                                float * out,
                                int32_t n_head_local, int32_t n_kv_local,
-                               int32_t pos0, int32_t block_size, hipStream_t stream) {
+                               const StepParams * params, int32_t block_size, hipStream_t stream) {
     dim3 grid(n_head_local, block_size);
-    k_dflash2_block_attn<<<grid, 32, 0, stream>>>(q_blk, k_ring, v_ring, k_blk, v_blk, out, n_head_local, n_kv_local, pos0, block_size);
+    k_dflash2_block_attn<<<grid, 32, 0, stream>>>(q_blk, k_ring, v_ring, k_blk, v_blk, out, n_head_local, n_kv_local, params, block_size);
 }
 
 void launch_rmsnorm_f32(const float * x, const float * w, float * y,

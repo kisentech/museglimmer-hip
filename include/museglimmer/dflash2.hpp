@@ -74,14 +74,14 @@ void launch_dflash2_attn_prep(const float * q_in, const float * k_in, const floa
                               const float * q_norm_w, const float * k_norm_w,
                               float * q_out, __half * k_out, __half * v_out,
                               int32_t n_head_local, int32_t n_kv_local, float eps,
-                              int32_t pos_start, int32_t batch, hipStream_t stream);
+                              const StepParams * params, int32_t batch, hipStream_t stream);
 
 // Write context K/V into draft SWA-2048 ring buffer at positions [pos_start .. pos_start + batch)
 void launch_dflash2_kv_store_ring(const float * k_in, const float * v_in,
                                   const float * k_norm_w,
                                   __half * k_ring, __half * v_ring,
                                   int32_t n_kv_local, float eps,
-                                  int32_t pos_start, int32_t batch, hipStream_t stream);
+                                  const StepParams * params, int32_t batch, hipStream_t stream);
 
 // Non-causal SWA-2048 attention for noise block [block_size=16] attending to:
 //   context ring buffer [max(0, pos0 - 2047) .. pos0 - 1]  U  current block [k_blk, v_blk] (16 tokens)
@@ -90,7 +90,7 @@ void launch_dflash2_block_attn(const float * q_blk,
                                const __half * k_blk, const __half * v_blk,
                                float * out,
                                int32_t n_head_local, int32_t n_kv_local,
-                               int32_t pos0, int32_t block_size, hipStream_t stream);
+                               const StepParams * params, int32_t block_size, hipStream_t stream);
 
 void launch_rmsnorm_f32(const float * x, const float * w, float * y,
                         int32_t dim, float eps, int32_t batch, hipStream_t stream);

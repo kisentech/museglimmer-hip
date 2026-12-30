@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace museglimmer {
 
@@ -65,6 +66,27 @@ __device__ __forceinline__ i32x8_t wmma_i8_16x16x16(uint4, uint4, i32x8_t c) { r
 //   scale = fp16(max(amax / 127.0, 2^-24))
 //   q     = clamp(rtne(x / scale), -127, 127)
 // ============================================================================
+// Assign a complete 256-element quantization group to one wave. This
+// preserves the scalar rounding and exact integer sum while eliminating
+// two block barriers and an LDS round trip per group.
+template<class Read>
+__device__ __forceinline__ void quantize_groups(int groups, float inv_s, int8_t * qs,
+                                                int32_t * sums, Read read) {
+    const int lane = threadIdx.x % kWaveSize;
+    for (int g = threadIdx.x / kWaveSize; g < groups; g += blockDim.x / kWaveSize) {
+        int sum = 0;
+#pragma unroll
+        for (int i = 0; i < 256; i += kWaveSize) {
+            const int idx = g * 256 + i + lane;
+            const int q = max(-127, min(127, __float2int_rn(read(idx) * inv_s)));
+            qs[idx] = static_cast<int8_t>(q);
+            sum += q;
+        }
+        sum = warp_reduce_sum_i32(sum);
+        if (lane == 0) sums[g] = sum;
+    }
+}
+
 __global__ void k_rmsnorm_act_i8(const float * __restrict__ x, const float * __restrict__ w,
                                  float * __restrict__ y_f32,
                                  int8_t * __restrict__ y_qs, float * __restrict__ y_scale,
@@ -125,23 +147,9 @@ __global__ void k_rmsnorm_act_i8(const float * __restrict__ x, const float * __r
     const float scale = s_red[1];
     const float inv_s = 1.0f / scale;
 
-    // Pass 3: quantize 256-elem groups (1 warp handles 1/8? No: block=256 threads = 1 group per loop!)
-    for (int g = 0; g < n_groups; ++g) {
-        const int idx = g * 256 + tid;
-        const float v = yr ? yr[idx] : (xr[idx] * inv_rms * (w ? w[idx] : 1.0f));
-        int q = __float2int_rn(v * inv_s);
-        q = max(-127, min(127, q));
-        qr[idx] = static_cast<int8_t>(q);
-        int32_t wsum = warp_reduce_sum_i32(q);
-        if (lane == 0) s_red[wid] = __int_as_float(wsum);
-        __syncthreads();
-        if (tid == 0) {
-            int32_t gsum = 0;
-            for (int k = 0; k < 8; ++k) gsum += __float_as_int(s_red[k]);
-            qsr[g] = gsum;
-        }
-        __syncthreads();
-    }
+    quantize_groups(n_groups, inv_s, qr, qsr, [=](int idx) {
+        return yr ? yr[idx] : (xr[idx] * inv_rms * (w ? w[idx] : 1.0f));
+    });
 }
 
 __global__ void k_quantize_act_i8(const float * __restrict__ x,
@@ -177,21 +185,9 @@ __global__ void k_quantize_act_i8(const float * __restrict__ x,
     __syncthreads();
     const float inv_s = 1.0f / s_red[1];
 
-    for (int g = 0; g < n_groups; ++g) {
-        const int idx = g * 256 + tid;
-        int q = __float2int_rn(xr[idx] * inv_s);
-        q = max(-127, min(127, q));
-        qr[idx] = static_cast<int8_t>(q);
-        int32_t wsum = warp_reduce_sum_i32(q);
-        if (lane == 0) s_red[wid] = __int_as_float(wsum);
-        __syncthreads();
-        if (tid == 0) {
-            int32_t gsum = 0;
-            for (int k = 0; k < 8; ++k) gsum += __float_as_int(s_red[k]);
-            qsr[g] = gsum;
-        }
-        __syncthreads();
-    }
+    quantize_groups(n_groups, inv_s, qr, qsr, [=](int idx) {
+        return xr[idx];
+    });
 }
 
 __global__ void k_swiglu_act_i8(const float * __restrict__ gate, const float * __restrict__ up,
@@ -231,39 +227,21 @@ __global__ void k_swiglu_act_i8(const float * __restrict__ gate, const float * _
     __syncthreads();
     const float inv_s = 1.0f / s_red[1];
 
-    for (int g = 0; g < n_groups; ++g) {
-        const int idx = g * 256 + tid;
-        const float v = silu_f(gr[idx]) * ur[idx];
-        int q = __float2int_rn(v * inv_s);
-        q = max(-127, min(127, q));
-        qr[idx] = static_cast<int8_t>(q);
-        int32_t wsum = warp_reduce_sum_i32(q);
-        if (lane == 0) s_red[wid] = __int_as_float(wsum);
-        __syncthreads();
-        if (tid == 0) {
-            int32_t gsum = 0;
-            for (int k = 0; k < 8; ++k) gsum += __float_as_int(s_red[k]);
-            qsr[g] = gsum;
-        }
-        __syncthreads();
-    }
+    quantize_groups(n_groups, inv_s, qr, qsr, [=](int idx) {
+        return silu_f(gr[idx]) * ur[idx];
+    });
 }
 
 // ============================================================================
 // Coalesced WTileFq4 GEMV (B = 1..4) — exact W4A8 with sudot4!
 // ============================================================================
 template <typename OutT, int B>
-__global__ void k_fq4_gemv(const WTileFq4 * __restrict__ tiles,
+__device__ __forceinline__ void gemv_tile(int rt, const WTileFq4 * __restrict__ tiles,
                            const int8_t * __restrict__ x_qs,
                            const float * __restrict__ x_scale,
                            const int32_t * __restrict__ x_qsum,
                            OutT * __restrict__ y,
-                           int32_t n_groups, int32_t rows, int32_t n_rt) {
-    const int wid  = threadIdx.x / kWaveSize;
-    const int lane = threadIdx.x % kWaveSize;
-    const int rt   = blockIdx.x * 4 + wid;
-    if (rt >= n_rt) return;
-
+                           int32_t n_groups, int32_t rows, int lane) {
     const int r   = lane & 15;
     const int kh  = lane >> 4; // 0 or 1
     const int row = rt * 16 + r;
@@ -333,6 +311,41 @@ __global__ void k_fq4_gemv(const WTileFq4 * __restrict__ tiles,
             else                             y[static_cast<size_t>(t) * rows + row] = acc[t];
         }
     }
+}
+
+template <typename OutT, int B>
+__global__ void k_fq4_gemv(const WTileFq4 * __restrict__ tiles,
+                           const int8_t * __restrict__ x_qs,
+                           const float * __restrict__ x_scale,
+                           const int32_t * __restrict__ x_qsum,
+                           OutT * __restrict__ y,
+                           int32_t n_groups, int32_t rows, int32_t n_rt) {
+    const int wid  = threadIdx.x / kWaveSize;
+    const int lane = threadIdx.x % kWaveSize;
+    const int rt   = blockIdx.x * (blockDim.x / kWaveSize) + wid;
+    if (rt >= n_rt) return;
+
+    gemv_tile<OutT, B>(rt, tiles, x_qs, x_scale, x_qsum, y, n_groups, rows, lane);
+}
+
+// Flatten projections into a single grid so the small K/V matrices do not
+// run two separate, underoccupied dispatches. One wave owns one tile.
+template<bool WithKV, bool SingleQ = false>
+__global__ void k_verify_projections(ActI8 x, int groups, ProjectionPair main, ProjectionPair kv) {
+    int tile = (blockIdx.x * blockDim.x + threadIdx.x) / kWaveSize;
+    if constexpr (WithKV) {
+        const int main_tiles = main.rows / (SingleQ ? 16 : 8);
+        if (tile >= main_tiles) {
+            tile -= main_tiles;
+            main = kv;
+        }
+    }
+    const int count = main.rows / 16;
+    if (tile >= 2 * count) return;
+    const bool second = tile >= count;
+    gemv_tile<float, 4>(second ? tile - count : tile, second ? main.second : main.first,
+                        x.qs, x.scale, x.qsum, second ? main.out_second : main.out_first,
+                        groups, main.rows, threadIdx.x % kWaveSize);
 }
 
 // ============================================================================
@@ -455,14 +468,31 @@ __global__ void k_fq4_wmma(const WTileFq4 * __restrict__ tiles,
     }
 }
 
+int gemv_waves() {
+    // One wave per independent row tile. Both GPUs can use different
+    // workgroup sizes without changing reduction order.
+    static const auto tuning = [] {
+        struct Waves { int gpu0 = 4, gpu1 = 4; } w;
+        const char * spec = std::getenv("MUSE_GEMV_WAVES");
+        auto valid = [](int n) { return n == 1 || n == 2 || n == 4 || n == 8; };
+        if (spec && std::sscanf(spec, "%d,%d", &w.gpu0, &w.gpu1) == 2 &&
+            valid(w.gpu0) && valid(w.gpu1)) return w;
+        return Waves{};
+    }();
+    int dev = 0;
+    if (tuning.gpu0 != tuning.gpu1) (void)hipGetDevice(&dev);
+    return dev == 0 ? tuning.gpu0 : tuning.gpu1;
+}
+
 template <typename OutT>
 void dispatch_fq4_gemm(const WTileFq4 * tiles, ActI8 x, OutT * y,
                        int32_t rows, int32_t cols, int32_t batch, hipStream_t stream) {
     const int32_t n_groups = cols >> 8;
     const int32_t n_rt     = (rows + 15) >> 4;
     if (batch <= 4) {
-        const dim3 grid((n_rt + 3) >> 2);
-        const dim3 block(128);
+        const int waves = gemv_waves();
+        const dim3 grid((n_rt + waves - 1) / waves);
+        const dim3 block(waves * kWaveSize);
         if (batch == 1)      k_fq4_gemv<OutT, 1><<<grid, block, 0, stream>>>(tiles, x.qs, x.scale, x.qsum, y, n_groups, rows, n_rt);
         else if (batch == 2) k_fq4_gemv<OutT, 2><<<grid, block, 0, stream>>>(tiles, x.qs, x.scale, x.qsum, y, n_groups, rows, n_rt);
         else if (batch == 3) k_fq4_gemv<OutT, 3><<<grid, block, 0, stream>>>(tiles, x.qs, x.scale, x.qsum, y, n_groups, rows, n_rt);
@@ -479,6 +509,20 @@ void dispatch_fq4_gemm(const WTileFq4 * tiles, ActI8 x, OutT * y,
 }
 
 } // namespace
+
+void launch_verify_projections(ActI8 x, int32_t cols, ProjectionPair main,
+                               ProjectionPair kv, hipStream_t stream) {
+    const int waves = gemv_waves();
+    // DFlash has Q/K/V but no gate projection.
+    const int tiles = main.rows / (main.second ? 8 : 16) + kv.rows / 8;
+    const int blocks = (tiles + waves - 1) / waves;
+    if (!main.second)
+        k_verify_projections<true, true><<<blocks, waves * kWaveSize, 0, stream>>>(x, cols / 256, main, kv);
+    else if (kv.rows)
+        k_verify_projections<true><<<blocks, waves * kWaveSize, 0, stream>>>(x, cols / 256, main, kv);
+    else
+        k_verify_projections<false><<<blocks, waves * kWaveSize, 0, stream>>>(x, cols / 256, main, kv);
+}
 
 void launch_rmsnorm_act_i8(const float * x, const float * w, float * y_f32, ActI8 y_i8,
                            int32_t dim, float eps, int32_t batch, hipStream_t stream) {

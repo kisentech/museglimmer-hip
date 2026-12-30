@@ -283,6 +283,8 @@ __global__ void k_ar_sum_f16_single(float * __restrict__ ar_sum,
                 break;
             }
         }
+        if (d_params->ar_wait_ticks)
+            d_params->ar_wait_ticks[seq_off] = static_cast<uint64_t>(wall_clock64()) - t0;
     }
     __syncthreads();
     if (s_abort) return;
@@ -345,6 +347,8 @@ __global__ void k_ar_sum_post_rmsnorm_add_single(float * __restrict__ x_res,
                 break;
             }
         }
+        if (d_params->ar_wait_ticks)
+            d_params->ar_wait_ticks[seq_off] = static_cast<uint64_t>(wall_clock64()) - t0;
     }
     __syncthreads();
     if (s_abort) return;
@@ -889,11 +893,11 @@ __global__ void k_glimmer_decode_reduce_gated(const float * __restrict__ split_o
 
 // ============================================================================
 // 4b. GQA-Shared FP16 WMMA FlashDecoding (Split-KV for Global Layers)
-//     1 CTA handles ALL local Q heads belonging to one kv_h x B batch tokens (up to 16*4=64 queries).
+//     Each CTA covers one KV head and up to 8 (compact) or 16 local Q heads.
 //     8 waves = 256 threads = 2 query-tile groups (wg=0..1) x 4 waves/group (32 dims/wave).
-//     Reads each [16, 128] K/V tile ONCE (vectorized uint32 Q4 / uint4 FP16) for all 16*B queries.
+//     Each CTA reads a [16,128] K/V tile once for its assigned queries.
 // ============================================================================
-template <int B, bool USE_Q4>
+template <int B, bool USE_Q4, bool Compact = false>
 __global__ void k_glimmer_decode_splitk_wmma(const float * __restrict__ q,
                                              const __half * __restrict__ k_f16, const __half * __restrict__ v_f16,
                                              const uint8_t * __restrict__ k_q4, const __half * __restrict__ ks_q4, const __half * __restrict__ ko_q4,
@@ -906,10 +910,14 @@ __global__ void k_glimmer_decode_splitk_wmma(const float * __restrict__ q,
     constexpr float SCALE = ModelConfig::kAttnScale;
     constexpr float LOG2E = 1.4426950408889634f;
 
-    const int first_kv = q_head_off / qpkv_global;
-    const int kv_h     = first_kv + blockIdx.x;
-    const int h_beg    = max(0, kv_h * qpkv_global - q_head_off);
-    const int h_end    = min(n_head_local, (kv_h + 1) * qpkv_global - q_head_off);
+    // Compact blocks process eight Q heads at B=4. Split at global
+    // eight-head boundaries so a block never straddles two KV heads.
+    constexpr int MaxQueries = Compact ? 32 : 64;
+    const int heads_per_block = Compact ? 8 : qpkv_global;
+    const int group = q_head_off / heads_per_block + blockIdx.x;
+    const int kv_h = (group * heads_per_block) / qpkv_global;
+    const int h_beg = max(0, group * heads_per_block - q_head_off);
+    const int h_end = min(n_head_local, (group + 1) * heads_per_block - q_head_off);
     const int n_h      = h_end - h_beg;
     const int M        = n_h * B; // <= 64
     const int sp       = blockIdx.y;
@@ -934,13 +942,13 @@ __global__ void k_glimmer_decode_splitk_wmma(const float * __restrict__ q,
         return;
     }
 
-    __shared__ _Float16 s_q[64][HD + 8];
+    __shared__ _Float16 s_q[Compact ? 1 : MaxQueries][HD + 8];
     __shared__ _Float16 s_k[16][HD + 8];
     __shared__ _Float16 s_v[16][HD + 8];
     __shared__ float    s_sc[2][4][16][16];
     __shared__ _Float16 s_p[2][16][16];
-    __shared__ float    s_m[64];
-    __shared__ float    s_l[64];
+    __shared__ float    s_m[MaxQueries];
+    __shared__ float    s_l[MaxQueries];
     __shared__ float    s_eo[2][16];
 
     const int wg   = tid >> 7;       // 0..1
@@ -952,33 +960,55 @@ __global__ void k_glimmer_decode_splitk_wmma(const float * __restrict__ q,
     const size_t q_stride  = static_cast<size_t>(n_head_local) * HD;
     const size_t kv_stride = static_cast<size_t>(n_kv) * HD;
 
-    // Load all M queries (<= 64) into s_q[64][HD+8]
-    for (int idx = tid; idx < 64 * HD; idx += 256) {
-        const int m = idx >> 7;
-        const int d = idx & 127;
+    // In the single-pass layout each wave can hold its Q fragments in
+    // registers across all KV tiles. Match the WMMA operand layout on RDNA3/4.
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int fragment = 8;
+    f16x8_t query[2] = {};
+#else
+    constexpr int fragment = 16;
+    f16x16_t query[2] = {};
+#endif
+    if constexpr (Compact) {
+        const int m = wg * 16 + r;
         if (m < M) {
-            const int bt = m % B;
-            const int h  = h_beg + (m / B);
-            s_q[m][d] = static_cast<_Float16>(q[static_cast<size_t>(bt) * q_stride + h * HD + d] * SCALE);
-        } else {
-            s_q[m][d] = static_cast<_Float16>(0.0f);
+            const int h = h_beg + m / B;
+            const size_t base = (m % B) * q_stride + h * HD + wid * 32 + (kh * fragment) % 16;
+#pragma unroll
+            for (int di = 0; di < 2; ++di) {
+#pragma unroll
+                for (int j = 0; j < fragment; ++j)
+                    query[di][j] = static_cast<_Float16>(q[base + di * 16 + j] * SCALE);
+            }
+        }
+    } else {
+        for (int idx = tid; idx < MaxQueries * HD; idx += 256) {
+            const int m = idx >> 7;
+            const int d = idx & 127;
+            if (m < M) {
+                const int bt = m % B;
+                const int h  = h_beg + (m / B);
+                s_q[m][d] = static_cast<_Float16>(q[static_cast<size_t>(bt) * q_stride + h * HD + d] * SCALE);
+            } else {
+                s_q[m][d] = static_cast<_Float16>(0.0f);
+            }
         }
     }
-    if (tid < 64) {
+    if (tid < MaxQueries) {
         s_m[tid] = -1e30f;
         s_l[tid] = 0.0f;
     }
     __syncthreads();
 
-    f32x8_t o_acc[2][2];
+    f32x8_t o_acc[MaxQueries / 32][2];
 #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < MaxQueries / 32; ++pass) {
         o_acc[pass][0] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         o_acc[pass][1] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     }
 
     const int d_wave  = wid * 32;
-    const int n_pass  = (M > 32) ? 2 : 1;
+    const int n_pass  = (!Compact && M > 32) ? 2 : 1;
 
     for (int t0 = t_start; t0 < t_end; t0 += 16) {
         const int n_valid = min(16, t_end - t0);
@@ -1045,10 +1075,10 @@ __global__ void k_glimmer_decode_splitk_wmma(const float * __restrict__ q,
                 const int d0 = d_wave + di * 16;
 #if defined(__gfx1200__) || defined(__gfx1201__)
                 const f16x8_t ka   = *reinterpret_cast<const f16x8_t *>(&s_k[r][d0 + kh * 8]);
-                const f16x8_t qb_v = *reinterpret_cast<const f16x8_t *>(&s_q[q_base + r][d0 + kh * 8]);
+                const f16x8_t qb_v = Compact ? query[di] : *reinterpret_cast<const f16x8_t *>(&s_q[q_base + r][d0 + kh * 8]);
 #else
                 const f16x16_t ka   = *reinterpret_cast<const f16x16_t *>(&s_k[r][d0]);
-                const f16x16_t qb_v = *reinterpret_cast<const f16x16_t *>(&s_q[q_base + r][d0]);
+                const f16x16_t qb_v = Compact ? query[di] : *reinterpret_cast<const f16x16_t *>(&s_q[q_base + r][d0]);
 #endif
                 sc = wmma_f16_16x16x16(ka, qb_v, sc);
             }
@@ -1881,7 +1911,19 @@ void launch_glimmer_attn_decode_gated(const float * q, const float * gate,
             if (batch == 1)      k_glimmer_decode_splitk_wmma<1, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
             else if (batch == 2) k_glimmer_decode_splitk_wmma<2, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
             else if (batch == 3) k_glimmer_decode_splitk_wmma<3, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
-            else                 k_glimmer_decode_splitk_wmma<4, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+            else {
+                // Bit mask for the 20:12 layout: bit 0 for the shard starting at Q0,
+                // bit 1 for the other shard. Keep the original time-axis reduction.
+                const char * mode = std::getenv("MUSE_ATTN_COMPACT");
+                const int mask = mode ? std::atoi(mode) : 3;
+                if (qpkv_global == 16 && (mask & (q_head_off == 0 ? 1 : 2))) {
+                    const int blocks = (q_head_off % 8 + n_head_local + 7) / 8;
+                    const dim3 compact_grid(blocks, n_splits);
+                    k_glimmer_decode_splitk_wmma<4, true, true><<<compact_grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+                } else {
+                    k_glimmer_decode_splitk_wmma<4, true><<<grid, 256, 0, stream>>>(q, nullptr, nullptr, k_cache_q4, k_scale_q4, k_off_q4, v_cache_q4, v_scale_q4, v_off_q4, split_o, split_ml, n_head_local, q_head_off, n_kv, qpkv_global, kv_cap, is_global, n_splits, d_params);
+                }
+            }
         }
         k_glimmer_decode_reduce_gated<<<dim3(n_head_local, batch), 128, 0, stream>>>(split_o, split_ml, gate, out, n_head_local, n_splits);
         return;

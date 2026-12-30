@@ -17,7 +17,8 @@
 - **FQ4 グローバル KV キャッシュ（最大 1M コンテキスト）& GQA 共有 HIP カーネル**:
   - グローバル KV キャッシュは `fq4`（group size 32、4.06 KiB/tok、ローカル SWA-2048 は FP16 維持）または `f16`（13.0 KiB/tok）を選択可能。
   - **Prefill（GQA 共有 WMMA）**: 1 CTA あたり 4 Q ヘッドで `[16, 128]` LDS K/V タイルを共有し、`uint32` Q4 / `uint4` FP16 ベクトルロードを実行（42k 深度でグローバル Attention 約 2.6 倍高速化）。
-  - **Decode（GQA 共有 WMMA FlashDecoding）**: 1 CTA で同一 `kv_h` に属する全ローカル Q ヘッド × `B` トークン（最大 64 クエリ）を FP16 WMMA で一括処理し、`[16, 128]` K/V タイルを 1 回だけロード（`uint32` Q4 / `uint4` FP16）、深度別 Split-KV バケット（`SPLIT_BUCKETS`、既定 `16,64,256`）を HIP Graph 化。
+  - **Decode（GQA 共有 WMMA FlashDecoding）**: FQ4 の B=4 では 1 CTA が同じ KV ヘッドに属する最大 8 Q ヘッドを処理し、Q をレジスタに保持。時間方向の分割は深度別の HIP Graph（`SPLIT_BUCKETS`、既定 `16,64,256`）を使用。`MUSE_ATTN_COMPACT=0` で従来の最大 16 ヘッド方式に戻せる。
+  - **DFlash-2**: B=4 で Draft の Q/K/V と FFN Gate/Up、Inject の K/V をそれぞれ統合。`MUSE_DF_GROUPED=0` で個別起動に戻せる。
 - **OpenAI 互換 HTTP/SSE サーバ & 信頼性設計**:
   - エンドポイント: `/health`、`/v1/models`、`/v1/chat/completions`（SSE ストリーミング、tool calls、マルチモーダル画像、thinking/reasoning effort、`stream_options.include_usage` 対応）。
   - **リクエスト経路の非同期コピーからページング可能メモリを排除**: `save_state`、`restore_state`、画像埋め込みスプライス、`VisionEncoder::encode_image_rgb` はすべてデバイス別ピン留めリングバッファ（`PinnedStager`）経由で転送し、`main()` で `PR_SET_THP_DISABLE` を設定。リクエスト経路の HIP エラーは `handle_chat` の `try/catch` で安全に捕捉。
@@ -109,6 +110,7 @@ export DFLASH_DIR=/path/to/Muse-Glimmer-1.5-30B-INT4-assistant  # 空で無効�
 - `bench/switch_thrash.py` — 会話切替ストレステスト
 - `MODEL_DIR=/path/to/model bench/tokenizer_check.py` — `o200k_base` プリトークナイザ＋BPE オラクル照合（`--tokenize-stdin`）
 - `bench/compare_glimmer.py` — 4.7k prefill、実タスク decode（`verify_steps`）、品質・コーディング、4 Hz VRAM 計測
+- [長文キャッシュと Verify の実測結果・再現手順](bench/PERF-20261230.md) — `bench/long_cache.py`、`bench/verify_ab.py`、`bench/verify_kernels.sh`
 - `bench/depth_tg.py` — 8k〜128k 深度での prefill / decode / needle 検索
 - `bench/sampling_check.py` — 温度 0.2〜2.0 での事実回答精度スイープ
 
