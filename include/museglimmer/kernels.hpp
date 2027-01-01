@@ -57,32 +57,47 @@ struct TopKResult {
 };
 
 // --- Embedding & Coherent Dual-GPU Broadcast / AllReduce ---
+// Per-GPU VRAM scratch for the multi-block AllReduce / broadcast kernels (batch <= 4).
+// Zero-initialised once; every kernel leaves it zeroed again before it exits.
+struct ArSync {
+    uint32_t arrive;      // blocks that published their payload
+    uint32_t go;          // 0 = waiting, 1 = peer payload visible, 2 = aborted
+    uint32_t depart;      // blocks that finished the invocation
+    float    part[16][8]; // per-row wave partials of the post-norm sum of squares
+    uint32_t row_arrive[16];
+};
+
 void launch_embed_lookup_fq4(const uint8_t * embd_packed, const __half * embd_scale, const __half * embd_off,
                              const int32_t * d_tokens, const StepParams * d_params,
                              int32_t hidden_size, int32_t batch, float * out, hipStream_t stream);
 
 void launch_rmsnorm_unit(const float * x, float * y_f32, int32_t dim, float eps, int32_t batch, hipStream_t stream);
 
+// `sync` is the scratch of the device the kernel runs on (the receiver for *_recv).
 void launch_bcast_send_f16(const float * src_f32, __half * mapped_f16, uint32_t * flag,
-                           const StepParams * d_params, uint32_t seq_off, int32_t n_elems, hipStream_t stream);
+                           const StepParams * d_params, uint32_t seq_off, int32_t n_elems,
+                           ArSync * sync, hipStream_t stream);
 
 void launch_bcast_recv_f16(float * dst_f32, const __half * mapped_f16, const uint32_t * flag,
                            uint32_t * ar_error,
-                           const StepParams * d_params, uint32_t seq_off, int32_t n_elems, hipStream_t stream);
+                           const StepParams * d_params, uint32_t seq_off, int32_t n_elems,
+                           ArSync * sync, hipStream_t stream);
 
 // Post-norm(eps=1e-8) + residual add fused AFTER AllReduce!
 void launch_ar_sum_f16(float * ar_sum, const __half * local_f16,
                        __half * self_mapped_f16, const __half * peer_mapped_f16,
                        uint32_t * flag_self, const uint32_t * flag_peer,
                        uint32_t * ar_error,
-                       const StepParams * d_params, uint32_t seq_off, int32_t n_elems, hipStream_t stream);
+                       const StepParams * d_params, uint32_t seq_off, int32_t n_elems,
+                       ArSync * sync, hipStream_t stream);
 
 void launch_ar_post_rmsnorm_add_f16(float * x_res, float * ar_sum, const __half * local_f16,
                                     __half * self_mapped_f16, const __half * peer_mapped_f16,
                                     uint32_t * flag_self, const uint32_t * flag_peer,
                                     uint32_t * ar_error, const float * post_w,
                                     const StepParams * d_params, uint32_t seq_off,
-                                    int32_t dim, float eps, int32_t batch, hipStream_t stream);
+                                    int32_t dim, float eps, int32_t batch,
+                                    ArSync * sync, hipStream_t stream);
 
 void launch_post_rmsnorm_add(float * x_res, const float * branch_out, const float * post_w,
                              int32_t dim, float eps, int32_t batch, hipStream_t stream);

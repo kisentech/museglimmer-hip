@@ -13,7 +13,7 @@ Designed for asymmetric dual-GPU consumer AMD hardware: **RX 7800 XT (`ROCm0`, `
   - Supports **DFlash-2** speculative decoding (`Muse-Glimmer-1.5-30B-INT4-assistant`, 5 layers, block size 16) and **ViT-G/14** vision encoder (50 layers on GPU 1).
 - **Bandwidth-Intensity-Aware Asymmetric Tensor Parallelism (BIA-TP)**:
   - Splits compute/weights proportional to memory bandwidth (`FFN 12544:7424`, `Q 20:12`, `vocab 126976:75072`, `DFlash-2 KV 5:3`) with replicated K/V heads to avoid KV synchronization across cards.
-  - Uses host-staged coherent AllReduce across the asymmetric PCIe links (no P2P required).
+  - Uses host-staged coherent AllReduce across the asymmetric PCIe links (no P2P required). For B ≤ 4 the exchange runs from 16–32 workgroups instead of one, cutting a decode/verify AllReduce from ~86 µs to ~43 µs on the Gen3 x4 card with bit-identical outputs. `MUSE_AR_MULTI=0` restores the single-block kernels.
 - **FQ4 global KV cache (up to 1M context) & GQA-shared HIP kernels**:
   - Global KV cache supports `fq4` (group size 32, 4.06 KiB/tok global; local SWA-2048 rings stay FP16) or `f16` (13.0 KiB/tok global).
   - **Prefill (GQA-shared WMMA)**: 4 Q heads per CTA share one `[16, 128]` LDS K/V tile with vectorized `uint32` Q4 / `uint4` FP16 loads (~2.6× faster global attention at 42k).
@@ -43,6 +43,8 @@ Hardware: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16), ROCm 10.2.0. C
 | Peak VRAM with vision (RX 7800 XT / RX 9060 XT) | **14,550 / 13,430 MiB** (1,818 / 2,874 MiB free) | 8,878 / 8,680 MiB |
 
 With DFlash-2 and ViT-G/14 vision enabled, full model load takes ~7.7–7.9 s.
+
+2027-01-01: the multi-block AllReduce/broadcast exchange (see [PERF-20261230.md](bench/PERF-20261230.md)) raises decode by ~12.5% at bit-identical outputs (fresh load, temp 0: avg 66.5 → 74.8 tok/s, 27.3 → 30.7 vsteps/s); the table above is the pre-change baseline.
 
 ### Variance breakdown (3 fresh loads × 2 rounds, `n = 6`)
 
@@ -110,6 +112,7 @@ For personal paths, you can create a local gitignored `start.local.sh` wrapper t
 - `bench/switch_thrash.py` — alternating conversation switch stress test.
 - `MODEL_DIR=/path/to/model bench/tokenizer_check.py` — `o200k_base` pre-tokenizer + BPE oracle check (`--tokenize-stdin`).
 - `bench/compare_glimmer.py` — 4.7k prefill, real-task decode (`verify_steps`), quality, coding, 4 Hz VRAM.
+- `bench/ar_bench.sh` — per-op timing of the decode-path AllReduce/broadcast kernels, the raw PCIe link and the B=4 weight streams with the engine's shapes (`BUILD_DIR` selects the build tree; run it twice to compare an env switch such as `MUSE_AR_MULTI=0`).
 - [Long-context cache and Verify measurements (Japanese)](bench/PERF-20261230.md) — `bench/long_cache.py`, `bench/verify_ab.py`, and `bench/verify_kernels.sh`.
 - `bench/depth_tg.py` — prefill, decode (`verify_steps`), and needle retrieval across 8k–128k depths.
 - `bench/sampling_check.py` — factual accuracy sweep across temperatures 0.2–2.0.

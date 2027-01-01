@@ -159,6 +159,8 @@ void Engine::allocate_scratch(int dev) {
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&s.bcast_mapped), kArBufElems * sizeof(__half), hipHostMallocMapped | hipHostMallocCoherent));
     HIP_CHECK(hipHostMalloc(reinterpret_cast<void **>(&s.bcast_flag), sizeof(uint32_t), hipHostMallocMapped | hipHostMallocCoherent));
     *s.bcast_flag = 0;
+    HIP_CHECK(hipMalloc(&s.ar_sync, sizeof(ArSync)));
+    HIP_CHECK(hipMemset(s.ar_sync, 0, sizeof(ArSync)));
 
     int wall_khz = 0;
     if (hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, dev) == hipSuccess && wall_khz > 0) {
@@ -225,6 +227,7 @@ void Engine::free_scratch(int dev) {
     }
     s.prof_ev.clear();
     fh(s.ar_mapped_f16); fh(s.ar_flag); fh(s.ar_error); fh(s.ar_wait_ticks); fh(s.bcast_mapped); fh(s.bcast_flag);
+    f(s.ar_sync);
     s.stager.destroy();
     if (s.stream) { (void)hipStreamDestroy(s.stream); s.stream = nullptr; }
 }
@@ -743,10 +746,10 @@ void Engine::build_forward(int dev, int32_t batch, bool compute_logits, bool use
             }
             launch_rmsnorm_unit(s.ar_sum, s.x_res, H, meta_.rms_eps, batch, s.stream);
             launch_bcast_send_f16(s.x_res, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                                  s.d_params, 1, n_elems_H, s.stream);
+                                  s.d_params, 1, n_elems_H, s.ar_sync, s.stream);
         } else {
             launch_bcast_recv_f16(s.x_res, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                                  sc_[dev].ar_error, s.d_params, 1, n_elems_H, s.stream);
+                                  sc_[dev].ar_error, s.d_params, 1, n_elems_H, s.ar_sync, s.stream);
         }
     }
 
@@ -854,7 +857,7 @@ void Engine::build_forward(int dev, int32_t batch, bool compute_logits, bool use
                                            sc_[dev].ar_mapped_f16, sc_[peer].ar_mapped_f16,
                                            sc_[dev].ar_flag, sc_[peer].ar_flag, sc_[dev].ar_error,
                                            lw.attn_post_norm, s.d_params, seq_off,
-                                           H, meta_.post_norm_eps, batch, s.stream);
+                                           H, meta_.post_norm_eps, batch, s.ar_sync, s.stream);
         } else {
             launch_post_rmsnorm_add(s.x_res, s.ar_sum, lw.attn_post_norm, H, meta_.post_norm_eps, batch, s.stream);
         }
@@ -878,7 +881,7 @@ void Engine::build_forward(int dev, int32_t batch, bool compute_logits, bool use
                                            sc_[dev].ar_mapped_f16, sc_[peer].ar_mapped_f16,
                                            sc_[dev].ar_flag, sc_[peer].ar_flag, sc_[dev].ar_error,
                                            lw.ffn_post_norm, s.d_params, seq_off,
-                                           H, meta_.post_norm_eps, batch, s.stream);
+                                           H, meta_.post_norm_eps, batch, s.ar_sync, s.stream);
         } else {
             launch_post_rmsnorm_add(s.x_res, s.ar_sum, lw.ffn_post_norm, H, meta_.post_norm_eps, batch, s.stream);
         }
@@ -1114,11 +1117,11 @@ void Engine::run_dflash_inject(int32_t pos_start, int32_t batch) {
         launch_fq4_gemm_f32(df_weights_[1].fc, sc_[1].df_taps_act, sc_[1].df_ctx_h, H, 5 * H, batch, sc_[1].stream);
         launch_rmsnorm_f32(sc_[1].df_ctx_h, df_weights_[1].hidden_norm, sc_[1].df_ctx_h, H, meta_.rms_eps, batch, sc_[1].stream);
         launch_bcast_send_f16(sc_[1].df_ctx_h, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                              sc_[1].d_params, 1, batch * H, sc_[1].stream);
+                              sc_[1].d_params, 1, batch * H, sc_[1].ar_sync, sc_[1].stream);
 
         HIP_CHECK(hipSetDevice(0));
         launch_bcast_recv_f16(sc_[0].df_ctx_h, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                              sc_[0].ar_error, sc_[0].d_params, 1, batch * H, sc_[0].stream);
+                              sc_[0].ar_error, sc_[0].d_params, 1, batch * H, sc_[0].ar_sync, sc_[0].stream);
 
         for (int d = 0; d < 2; ++d) {
             HIP_CHECK(hipSetDevice(d));
@@ -1202,11 +1205,11 @@ void Engine::run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft,
                                 nullptr, sc_[1].d_params, H, bs, sc_[1].ar_sum, sc_[1].stream);
         launch_rmsnorm_unit(sc_[1].ar_sum, sc_[1].df_x, H, meta_.rms_eps, bs, sc_[1].stream);
         launch_bcast_send_f16(sc_[1].df_x, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                              sc_[1].d_params, 1, bs * H, sc_[1].stream);
+                              sc_[1].d_params, 1, bs * H, sc_[1].ar_sync, sc_[1].stream);
 
         HIP_CHECK(hipSetDevice(0));
         launch_bcast_recv_f16(sc_[0].df_x, sc_[1].bcast_mapped, sc_[1].bcast_flag,
-                              sc_[0].ar_error, sc_[0].d_params, 1, bs * H, sc_[0].stream);
+                              sc_[0].ar_error, sc_[0].d_params, 1, bs * H, sc_[0].ar_sync, sc_[0].stream);
 
         // 2. 5 DFlash-2 layers (5:3 KV split = 20:12 Q split, exact 62.5:37.5!)
         uint32_t seq_off = 1;
@@ -1245,7 +1248,7 @@ void Engine::run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft,
                 launch_quantize_act_i8(s.df_attn_out, s.act_o, dq, bs, s.stream);
                 launch_fq4_gemm_f16(lw.wo, s.act_o, s.local_f16, H, dq, bs, s.stream);
                 launch_ar_sum_f16(s.ar_sum, s.local_f16, sc_[d].ar_mapped_f16, sc_[peer].ar_mapped_f16,
-                                  sc_[d].ar_flag, sc_[peer].ar_flag, sc_[d].ar_error, s.d_params, ar_attn, bs * H, s.stream);
+                                  sc_[d].ar_flag, sc_[peer].ar_flag, sc_[d].ar_error, s.d_params, ar_attn, bs * H, s.ar_sync, s.stream);
                 launch_dflash2_conv(s.ar_sum, s.df_conv_dyn, lw.attn_conv_base, s.df_tmp, H, bs, 2, 16, 1, s.stream);
                 launch_residual_add_f32(s.df_x, s.df_tmp, bs * H, s.stream);
 
@@ -1264,7 +1267,7 @@ void Engine::run_dflash_draft(int32_t anchor_tok, int32_t pos0, int32_t n_draft,
                 launch_swiglu_act_i8(s.ffn_g_buf, s.ffn_u_buf, s.act_ffn, F, bs, s.stream);
                 launch_fq4_gemm_f16(lw.ffn_down, s.act_ffn, s.local_f16, H, F, bs, s.stream);
                 launch_ar_sum_f16(s.ar_sum, s.local_f16, sc_[d].ar_mapped_f16, sc_[peer].ar_mapped_f16,
-                                  sc_[d].ar_flag, sc_[peer].ar_flag, sc_[d].ar_error, s.d_params, ar_ffn, bs * H, s.stream);
+                                  sc_[d].ar_flag, sc_[peer].ar_flag, sc_[d].ar_error, s.d_params, ar_ffn, bs * H, s.ar_sync, s.stream);
                 launch_dflash2_conv(s.ar_sum, s.df_conv_dyn, lw.mlp_conv_base, s.df_tmp, H, bs, 2, 16, 1, s.stream);
                 launch_residual_add_f32(s.df_x, s.df_tmp, bs * H, s.stream);
             }

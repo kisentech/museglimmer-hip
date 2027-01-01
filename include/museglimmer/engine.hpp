@@ -233,6 +233,7 @@ private:
         uint32_t * ar_error      = nullptr;
         __half *   bcast_mapped  = nullptr;
         uint32_t * bcast_flag    = nullptr;
+        ArSync *   ar_sync       = nullptr; // VRAM barriers of the multi-block AllReduce / broadcast kernels (zeroed)
         uint64_t   ar_timeout_ticks = 1000000000ULL; // 10s fallback at 100 MHz wall clock
 
         // Optional per-layer prefill profiling events (allocated lazily when MUSE_PROFILE_PREFILL=1)

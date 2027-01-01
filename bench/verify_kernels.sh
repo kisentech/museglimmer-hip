@@ -8,6 +8,7 @@ flags=(-Iinclude -O3 -std=c++20 --offload-arch=gfx1101 --offload-arch=gfx1200)
 "$compiler" "${flags[@]}" -Dlaunch_quantize_act_i8=reference_quant \
     -Dlaunch_rmsnorm_act_i8=reference_norm -Dlaunch_swiglu_act_i8=reference_swiglu \
     -Dlaunch_fq4_gemm_f32=reference_gemv -Dlaunch_fq4_gemm_f16=reference_half \
+    -Dlaunch_verify_projections=reference_proj \
     -c "$out/reference.hip" -o "$out/reference.o"
 "$compiler" "${flags[@]}" -x hip -c bench/verify_kernels.cpp -o "$out/check.o"
 "$compiler" "${flags[@]}" --hip-link "$out/check.o" "$out/reference.o" \

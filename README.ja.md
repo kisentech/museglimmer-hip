@@ -13,7 +13,7 @@
   - **DFlash-2** 投機的ドラフタ（`Muse-Glimmer-1.5-30B-INT4-assistant`、5 層、block size 16）と **ViT-G/14** Vision エンコーダ（50 層、GPU 1 配置）をサポート。
 - **BIA-TP（帯域比に応じた非対称テンソル並列）**:
   - メモリ帯域比に合わせて計算・重みを分割（`FFN 12544:7424`、`Q 20:12`、`vocab 126976:75072`、`DFlash-2 KV 5:3`）。K/V ヘッドは両カードに複製保持し、カード間の KV 同期を排除。
-  - PCIe P2P 不要のホストステージング Coherent AllReduce を使用。
+  - PCIe P2P 不要のホストステージング Coherent AllReduce を使用。B ≤ 4 では 1 ブロックではなく 16〜32 ブロックで同時に送受信し、Gen3 x4 側の Decode/Verify の AllReduce を約 86 µs → 約 43 µs に短縮（出力はビット一致）。`MUSE_AR_MULTI=0` で旧単一ブロックカーネルに戻せます。
 - **FQ4 グローバル KV キャッシュ（最大 1M コンテキスト）& GQA 共有 HIP カーネル**:
   - グローバル KV キャッシュは `fq4`（group size 32、4.06 KiB/tok、ローカル SWA-2048 は FP16 維持）または `f16`（13.0 KiB/tok）を選択可能。
   - **Prefill（GQA 共有 WMMA）**: 1 CTA あたり 4 Q ヘッドで `[16, 128]` LDS K/V タイルを共有し、`uint32` Q4 / `uint4` FP16 ベクトルロードを実行（42k 深度でグローバル Attention 約 2.6 倍高速化）。
@@ -43,6 +43,8 @@
 | ピーク VRAM（Vision 込, RX 7800 XT / RX 9060 XT） | **14,550 / 13,430 MiB**（空き 1,818 / 2,874 MiB） | 8,878 / 8,680 MiB |
 
 DFlash-2 および ViT-G/14 Vision 有効時のフルロード所要時間は約 7.7–7.9 秒です。
+
+2027-01-01: マルチブロック化した AllReduce / broadcast（[PERF-20261230.md](bench/PERF-20261230.md)）により、出力がビット一致のまま Decode が約 12.5% 高速化しています（fresh load、temp 0: 平均 66.5 → 74.8 tok/s、27.3 → 30.7 vsteps/s）。上の表は変更前の基準値です。
 
 ### 分散の内訳（3 回の fresh load × 2 ラウンド、`n = 6`）
 
@@ -110,6 +112,7 @@ export DFLASH_DIR=/path/to/Muse-Glimmer-1.5-30B-INT4-assistant  # 空で無効�
 - `bench/switch_thrash.py` — 会話切替ストレステスト
 - `MODEL_DIR=/path/to/model bench/tokenizer_check.py` — `o200k_base` プリトークナイザ＋BPE オラクル照合（`--tokenize-stdin`）
 - `bench/compare_glimmer.py` — 4.7k prefill、実タスク decode（`verify_steps`）、品質・コーディング、4 Hz VRAM 計測
+- `bench/ar_bench.sh` — Decode 経路の AllReduce / broadcast カーネル、生の PCIe リンク、実形状での B=4 重みストリームの単体計測（`BUILD_DIR` でビルドツリーを指定。`MUSE_AR_MULTI=0` などの環境スイッチを変えて 2 回実行して比較）。
 - [長文キャッシュと Verify の実測結果・再現手順](bench/PERF-20261230.md) — `bench/long_cache.py`、`bench/verify_ab.py`、`bench/verify_kernels.sh`
 - `bench/depth_tg.py` — 8k〜128k 深度での prefill / decode / needle 検索
 - `bench/sampling_check.py` — 温度 0.2〜2.0 での事実回答精度スイープ

@@ -12,6 +12,8 @@ extern decltype(launch_quantize_act_i8) reference_quant;
 extern decltype(launch_swiglu_act_i8) reference_swiglu;
 extern decltype(launch_rmsnorm_act_i8) reference_norm;
 extern decltype(launch_fq4_gemm_f32) reference_gemv;
+extern decltype(launch_fq4_gemm_f16) reference_half;
+extern decltype(launch_verify_projections) reference_proj;
 }
 
 static void check(hipError_t status) {
@@ -102,8 +104,18 @@ int main() {
                         main.second = nullptr;
                         main.out_second = nullptr;
                     }
+                    // The grouped launch must match the per-matrix reference products,
+                    // and the committed grouped launch, bit for bit.
                     launch_verify_projections(act.view(), dim, main, pair(rows+second, kv), nullptr);
                     result.compare(expected, total * batch);
+                    Buffer<float> grouped(total*batch);
+                    auto pair_into = [&](float * out, int start, int n) {
+                        return ProjectionPair{matrix(start), matrix(start+n), out+batch*start, out+batch*(start+n), n};
+                    };
+                    auto main_into = pair_into(grouped.p, 0, rows);
+                    if (!second) { main_into.second = nullptr; main_into.out_second = nullptr; }
+                    reference_proj(act.view(), dim, main_into, pair_into(grouped.p, rows+second, kv), nullptr);
+                    grouped.compare(expected, total * batch);
                 }
             }
         }
