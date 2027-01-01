@@ -13,7 +13,7 @@
   - **DFlash-2** 投機的ドラフタ（`Muse-Glimmer-1.5-30B-INT4-assistant`、5 層、block size 16）と **ViT-G/14** Vision エンコーダ（50 層、GPU 1 配置）をサポート。
 - **BIA-TP（帯域比に応じた非対称テンソル並列）**:
   - メモリ帯域比に合わせて計算・重みを分割（`FFN 12544:7424`、`Q 20:12`、`vocab 126976:75072`、`DFlash-2 KV 5:3`）。K/V ヘッドは両カードに複製保持し、カード間の KV 同期を排除。
-  - PCIe P2P 不要のホストステージング Coherent AllReduce を使用。B ≤ 4 では 1 ブロックではなく 16〜32 ブロックで同時に送受信し、Gen3 x4 側の Decode/Verify の AllReduce を約 86 µs → 約 43 µs に短縮（出力はビット一致）。`MUSE_AR_MULTI=0` で旧単一ブロックカーネルに戻せます。
+  - PCIe P2P 不要のホストステージング Coherent AllReduce を使用。B=2〜4 では行ごとに 4 ブロックを使い、Gen3 x4 側の B=4 の AllReduce を約 86 µs から約 47 µs に短縮。B=1 の AllReduce は単一ブロックのままです。`MUSE_AR_MULTI=0` で broadcast を含めて旧実装に戻せます。
 - **FQ4 グローバル KV キャッシュ（最大 1M コンテキスト）& GQA 共有 HIP カーネル**:
   - グローバル KV キャッシュは `fq4`（group size 32、4.06 KiB/tok、ローカル SWA-2048 は FP16 維持）または `f16`（13.0 KiB/tok）を選択可能。
   - **Prefill（GQA 共有 WMMA）**: 1 CTA あたり 4 Q ヘッドで `[16, 128]` LDS K/V タイルを共有し、`uint32` Q4 / `uint4` FP16 ベクトルロードを実行（42k 深度でグローバル Attention 約 2.6 倍高速化）。
@@ -44,7 +44,7 @@
 
 DFlash-2 および ViT-G/14 Vision 有効時のフルロード所要時間は約 7.7–7.9 秒です。
 
-2027-01-01: マルチブロック化した AllReduce / broadcast（[PERF-20261230.md](bench/PERF-20261230.md)）により、出力がビット一致のまま Decode が約 12.5% 高速化しています（fresh load、temp 0: 平均 66.5 → 74.8 tok/s、27.3 → 30.7 vsteps/s）。上の表は変更前の基準値です。
+上の表はマルチブロック化前の基準値です。同期修正後の [AllReduce / broadcast 実測](bench/PERF-20261230.md) では、21 トークン入力の CLI ベンチで生成速度が 87.01 → 95.84 tok/s に向上しました。
 
 ### 分散の内訳（3 回の fresh load × 2 ラウンド、`n = 6`）
 

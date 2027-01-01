@@ -58,13 +58,12 @@ struct TopKResult {
 
 // --- Embedding & Coherent Dual-GPU Broadcast / AllReduce ---
 // Per-GPU VRAM scratch for the multi-block AllReduce / broadcast kernels (batch <= 4).
-// Zero-initialised once; every kernel leaves it zeroed again before it exits.
+// Counters start at zero and are reset by the last arriving block.
 struct ArSync {
-    uint32_t arrive;      // blocks that published their payload
-    uint32_t go;          // 0 = waiting, 1 = peer payload visible, 2 = aborted
-    uint32_t depart;      // blocks that finished the invocation
-    float    part[16][8]; // per-row wave partials of the post-norm sum of squares
-    uint32_t row_arrive[16];
+    uint32_t arrive;
+    uint32_t ready;       // written by the wait stage before each receive
+    float    part[4][8];  // wave partials of each row's sum of squares
+    uint32_t row_arrive[4];
 };
 
 void launch_embed_lookup_fq4(const uint8_t * embd_packed, const __half * embd_scale, const __half * embd_off,

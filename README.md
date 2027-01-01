@@ -13,7 +13,7 @@ Designed for asymmetric dual-GPU consumer AMD hardware: **RX 7800 XT (`ROCm0`, `
   - Supports **DFlash-2** speculative decoding (`Muse-Glimmer-1.5-30B-INT4-assistant`, 5 layers, block size 16) and **ViT-G/14** vision encoder (50 layers on GPU 1).
 - **Bandwidth-Intensity-Aware Asymmetric Tensor Parallelism (BIA-TP)**:
   - Splits compute/weights proportional to memory bandwidth (`FFN 12544:7424`, `Q 20:12`, `vocab 126976:75072`, `DFlash-2 KV 5:3`) with replicated K/V heads to avoid KV synchronization across cards.
-  - Uses host-staged coherent AllReduce across the asymmetric PCIe links (no P2P required). For B ≤ 4 the exchange runs from 16–32 workgroups instead of one, cutting a decode/verify AllReduce from ~86 µs to ~43 µs on the Gen3 x4 card with bit-identical outputs. `MUSE_AR_MULTI=0` restores the single-block kernels.
+  - Uses host-staged coherent AllReduce without PCIe P2P. Four workgroups per row at B=2–4 cut B=4 AllReduce from ~86 µs to ~47 µs on the Gen3 x4 card. B=1 AllReduce keeps the single-block kernel. `MUSE_AR_MULTI=0` restores the previous AllReduce and broadcast kernels.
 - **FQ4 global KV cache (up to 1M context) & GQA-shared HIP kernels**:
   - Global KV cache supports `fq4` (group size 32, 4.06 KiB/tok global; local SWA-2048 rings stay FP16) or `f16` (13.0 KiB/tok global).
   - **Prefill (GQA-shared WMMA)**: 4 Q heads per CTA share one `[16, 128]` LDS K/V tile with vectorized `uint32` Q4 / `uint4` FP16 loads (~2.6× faster global attention at 42k).
@@ -44,7 +44,7 @@ Hardware: RX 7800 XT (PCIe Gen3 x4) + RX 9060 XT (PCIe Gen4 x16), ROCm 10.2.0. C
 
 With DFlash-2 and ViT-G/14 vision enabled, full model load takes ~7.7–7.9 s.
 
-2027-01-01: the multi-block AllReduce/broadcast exchange (see [PERF-20261230.md](bench/PERF-20261230.md)) raises decode by ~12.5% at bit-identical outputs (fresh load, temp 0: avg 66.5 → 74.8 tok/s, 27.3 → 30.7 vsteps/s); the table above is the pre-change baseline.
+The table above predates the multi-block exchange. In the [updated AllReduce and broadcast measurements](bench/PERF-20261230.md), CLI decode on a 21-token prompt increased from 87.01 to 95.84 tok/s.
 
 ### Variance breakdown (3 fresh loads × 2 rounds, `n = 6`)
 

@@ -48,6 +48,7 @@ struct Dev {
     StepParams *d_params = nullptr;
     StepParams *h_params = nullptr;
     float *x_res = nullptr;
+    float *ar_sum = nullptr;
     float *post_w = nullptr;
     float *f32_buf = nullptr;
     __half *local_f16[4] = {};
@@ -66,6 +67,7 @@ void init_dev(Dev &d) {
     check(hipHostMalloc(reinterpret_cast<void **>(&d.h_params), sizeof(StepParams), hipHostMallocDefault));
     check(hipMalloc(&d.d_params, sizeof(StepParams)));
     check(hipMalloc(&d.x_res, 4 * kH * sizeof(float)));
+    check(hipMalloc(&d.ar_sum, 4 * kH * sizeof(float)));
     check(hipMalloc(&d.post_w, kH * sizeof(float)));
     check(hipMalloc(&d.f32_buf, 4 * kH * sizeof(float)));
     for (auto &p : d.local_f16) check(hipMalloc(&p, 4 * kH * sizeof(__half)));
@@ -109,7 +111,7 @@ void destroy_dev(Dev &d) {
     (void)hipStreamDestroy(d.stream);
     (void)hipFree(d.d_params);          (void)hipHostFree(d.h_params);
     (void)hipFree(d.x_res);             (void)hipFree(d.post_w);
-    (void)hipFree(d.f32_buf);
+    (void)hipFree(d.f32_buf);          (void)hipFree(d.ar_sum);
     for (auto p : d.local_f16) (void)hipFree(p);
     (void)hipFree(d.peer_sink);         (void)hipFree(d.ar_sync);
     (void)hipHostFree(d.ar_mapped);     (void)hipHostFree(d.bcast_mapped);     (void)hipHostFree(d.ar_flag);
@@ -138,11 +140,10 @@ void sync_both(Dev *dev) {
 
 using Op = void (*)(Dev *, int, uint32_t);
 
-// --- Engine's fused AllReduce + post-norm (Engine::build_forward) ---
 // --- Engine's AllReduce + post-norm and GPU 1 -> GPU 0 broadcast, as launched by Engine::build_forward ---
 void op_ar(Dev *dev, int d, uint32_t seq_off) {
     check(hipSetDevice(d));
-    launch_ar_post_rmsnorm_add_f16(dev[d].x_res, nullptr, dev[d].local_f16[0], dev[d].ar_mapped, dev[1 - d].ar_mapped,
+    launch_ar_post_rmsnorm_add_f16(dev[d].x_res, dev[d].ar_sum, dev[d].local_f16[0], dev[d].ar_mapped, dev[1 - d].ar_mapped,
                                    dev[d].ar_flag, dev[1 - d].ar_flag, dev[d].ar_error, dev[d].post_w,
                                    dev[d].d_params, seq_off, kH, kEps, dev[d].h_params->batch, dev[d].ar_sync, dev[d].stream);
 }
@@ -154,8 +155,73 @@ void op_bcast(Dev *dev, int d, uint32_t seq_off) {
     else        launch_bcast_recv_f16(dev[0].x_res, dev[1].bcast_mapped, dev[1].bcast_flag, dev[0].ar_error, dev[0].d_params, seq_off, n, dev[0].ar_sync, dev[0].stream);
 }
 
+// Withhold the peer, then reuse the same scratch for the normal exchange tests.
+void verify_timeout(Dev *dev, uint32_t &seq) {
+    auto &a = dev[0];
+    check(hipSetDevice(0));
+    const uint64_t normal_timeout = a.timeout_ticks;
+    a.timeout_ticks = 10000;
+    for (Op op : {op_bcast, op_ar}) {
+        set_params(a, 4, seq);
+        op(dev, 0, 1);
+        check(hipStreamSynchronize(a.stream));
+        ++seq;
+        if (__atomic_load_n(a.ar_error, __ATOMIC_ACQUIRE) != seq)
+            throw std::runtime_error("Missing peer did not trigger the expected timeout");
+        __atomic_store_n(a.ar_error, 0u, __ATOMIC_RELEASE);
+    }
+    a.timeout_ticks = normal_timeout;
+    std::puts("PASS: missing broadcast and AllReduce peer");
+}
+
+// Compare mixed batches against the single-block kernels on the same inputs.
+// Synchronize between rounds so the sender cannot reuse a live broadcast slot.
+void verify_exchange(Dev *dev, uint32_t &seq) {
+    for (int batch : {4, 1, 3, 2, 4}) {
+        const int n = batch * kH;
+        std::vector<float> ref[2];
+        check(hipSetDevice(1));
+        std::vector<float> payload(n);
+        for (int i = 0; i < n; ++i) payload[i] = (i % 127 - 63) * 0.013f + seq;
+        check(hipMemcpy(dev[1].f32_buf, payload.data(), n * sizeof(float), hipMemcpyHostToDevice));
+        for (bool reference : {true, false}) {
+            for (int d = 0; d < 2; ++d) {
+                check(hipSetDevice(d));
+                auto &a = dev[d];
+                auto &p = dev[1 - d];
+                ArSync *sync = reference ? nullptr : a.ar_sync;
+                set_params(a, batch, seq);
+                check(hipMemcpyAsync(a.x_res, a.f32_buf, n * sizeof(float), hipMemcpyDeviceToDevice, a.stream));
+                if (d == 1)
+                    launch_bcast_send_f16(a.f32_buf, a.bcast_mapped, a.bcast_flag, a.d_params, 1, n, sync, a.stream);
+                else
+                    launch_bcast_recv_f16(a.x_res, p.bcast_mapped, p.bcast_flag, a.ar_error, a.d_params, 1, n, sync, a.stream);
+                launch_ar_post_rmsnorm_add_f16(a.x_res, a.ar_sum, a.local_f16[batch-1], a.ar_mapped, p.ar_mapped,
+                                               a.ar_flag, p.ar_flag, a.ar_error, a.post_w, a.d_params, 2, kH,
+                                               kEps, batch, sync, a.stream);
+                launch_ar_sum_f16(a.ar_sum, a.local_f16[4-batch], a.ar_mapped, p.ar_mapped, a.ar_flag,
+                                  p.ar_flag, a.ar_error, a.d_params, 3, n, sync, a.stream);
+            }
+            sync_both(dev);
+            seq += 3;
+            for (int d = 0; d < 2; ++d) {
+                check(hipSetDevice(d));
+                std::vector<float> out(2 * n);
+                check(hipMemcpy(out.data(), dev[d].x_res, n * sizeof(float), hipMemcpyDeviceToHost));
+                check(hipMemcpy(out.data() + n, dev[d].ar_sum, n * sizeof(float), hipMemcpyDeviceToHost));
+                if (reference) ref[d] = out;
+                else if (std::memcmp(ref[d].data(), out.data(), out.size() * sizeof(float)))
+                    throw std::runtime_error("AllReduce / broadcast bitwise mismatch");
+            }
+        }
+    }
+    std::puts("PASS: broadcast, AllReduce and post-norm (B=1..4)");
+}
+
 // Time `ops_per_step` back-to-back ops from HIP graphs on both devices, like the decode step.
-double bench_graph(Dev *dev, int batch, Op op, int ops_per_step = kArsPerStep) {
+double bench_graph(Dev *dev, int batch, Op op, uint32_t &seq) {
+    // Broadcast has no reverse acknowledgment. Use each of the four slots once per replay.
+    const int ops_per_step = op == op_bcast ? 4 : kArsPerStep;
     hipGraphExec_t exec[2] = {};
     for (int d = 0; d < 2; ++d) {
         check(hipSetDevice(d));
@@ -168,14 +234,15 @@ double bench_graph(Dev *dev, int batch, Op op, int ops_per_step = kArsPerStep) {
         check(hipGraphInstantiate(&exec[d], graph, nullptr, nullptr, 0));
         check(hipGraphDestroy(graph));
     }
-    auto replay = [&](int s) {
-        for (int d = 0; d < 2; ++d) { check(hipSetDevice(d)); set_params(dev[d], batch, static_cast<uint32_t>(s) * 128); }
+    auto replay = [&] {
+        for (int d = 0; d < 2; ++d) { check(hipSetDevice(d)); set_params(dev[d], batch, seq); }
         for (int d = 0; d < 2; ++d) { check(hipSetDevice(d)); check(hipGraphLaunch(exec[d], dev[d].stream)); }
         sync_both(dev);
+        seq += ops_per_step;
     };
-    for (int s = 0; s < 3; ++s) replay(s);
+    for (int s = 0; s < 3; ++s) replay();
     const double t0 = ms_now();
-    for (int s = 3; s < 3 + kSteps; ++s) replay(s);
+    for (int s = 3; s < 3 + kSteps; ++s) replay();
     const double us = (ms_now() - t0) * 1000.0 / (kSteps * ops_per_step);
     for (int d = 0; d < 2; ++d) { check(hipSetDevice(d)); (void)hipGraphExecDestroy(exec[d]); }
     return us;
@@ -250,16 +317,23 @@ struct Tiles {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     Dev dev[2];
     for (int d = 0; d < 2; ++d) { check(hipSetDevice(d)); init_dev(dev[d]); }
 
+    uint32_t seq = 0;
+    verify_timeout(dev, seq);
+    verify_exchange(dev, seq);
     std::printf("\nper-op time inside HIP graphs (us):\n");
-    for (int batch : {1, 4}) {
-        std::printf("  batch=%d  allreduce=%.1f  bcast=%.1f\n", batch,
-                    bench_graph(dev, batch, op_ar),
-                    bench_graph(dev, batch, op_bcast, 16));
+    for (int batch : {1, 2, 3, 4}) {
+        const double ar = bench_graph(dev, batch, op_ar, seq);
+        const double bcast = bench_graph(dev, batch, op_bcast, seq);
+        std::printf("  batch=%d  allreduce=%.1f  bcast=%.1f\n", batch, ar, bcast);
         std::fflush(stdout);
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--exchange-only") == 0) {
+        for (int d = 0; d < 2; ++d) { check(hipSetDevice(d)); destroy_dev(dev[d]); }
+        return 0;
     }
 
     std::printf("\nraw link (no peer sync), us per copy:\n");

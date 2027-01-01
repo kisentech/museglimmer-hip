@@ -235,7 +235,8 @@ __global__ void k_bcast_wait(const uint32_t * __restrict__ flag, uint32_t * __re
 }
 
 __global__ void k_bcast_recv_f16_grid(float * __restrict__ dst_f32, const __half * __restrict__ mapped_f16,
-                                      const StepParams * __restrict__ d_params, uint32_t seq_off, int32_t n_elems) {
+                                      const StepParams * __restrict__ d_params, uint32_t seq_off, int32_t n_elems, const ArSync * sync) {
+    if (sync && !sync->ready) return;
     const uint32_t target = d_params->ar_seq_base + seq_off;
     const __half * src = mapped_f16 + static_cast<size_t>(target & 3u) * kArSlotElems;
     const int n4 = n_elems >> 2;
@@ -415,18 +416,11 @@ __global__ void k_ar_sum_post_rmsnorm_add_single(float * __restrict__ x_res,
 // ============================================================================
 // 2b. Multi-block coherent AllReduce / broadcast (batch <= 4)
 //
-// The single-block kernels above stream the payload through one workgroup. On the
-// RX 7800 XT's PCIe Gen3 x4 link that makes every exchange latency-bound (~86 us
-// per AllReduce at B=4). These variants publish and read the payload from 16-32
-// workgroups at once (~45 us) without changing a single result: block c of a row
-// covers exactly the elements that threads [64c, 64c+64) of the old 256-thread
-// block handled, so the per-thread FMA chains and the two-level reduction tree
-// are reproduced bit-for-bit.
-//
-// ArSync is per-GPU VRAM scratch. Every kernel leaves it zeroed again (the last
-// block to leave resets it), and stream order guarantees that the reset completes
-// before the next launch reads it.
+// The last publisher signals the peer and waits with a deadline. The receive
+// kernel runs next on the same stream. No block waits for another local block,
+// so neither stage requires the grid to be resident all at once.
 // ============================================================================
+constexpr int kMaxArV4     = 7; // 7 * 256 * 4 = 7168 >= 6656
 constexpr int kArThreads    = 64;  // 2 waves; 4 blocks cover the old 256 threads
 constexpr int kBcastBlocks  = 32;
 constexpr int kBcastThreads = 128;
@@ -451,74 +445,53 @@ __device__ __forceinline__ bool ar_wait_peer(const uint32_t * flag_peer, uint32_
     return ok;
 }
 
-// Last block to leave zeroes the scratch for the next launch. `rows` is the
-// batch of the invocation that is finishing.
-__device__ __forceinline__ void ar_reset_on_leave(ArSync * sync, uint32_t n_blocks, int rows) {
-    __syncthreads();
-    if (threadIdx.x != 0) return;
-    __threadfence();
-    const uint32_t left = __hip_atomic_fetch_add(&sync->depart, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
-    if (left == n_blocks) {
-        sync->arrive = 0;
-        sync->go = 0;
-        sync->depart = 0;
-        for (int r = 0; r < rows; ++r) sync->row_arrive[r] = 0;
-    }
-}
-
-template <bool kNorm>
-__global__ void k_ar_multi(float * __restrict__ x_res, float * __restrict__ ar_sum,
-                           const __half * __restrict__ local_f16,
-                           __half * __restrict__ self_mapped_f16, const __half * __restrict__ peer_mapped_f16,
-                           uint32_t * __restrict__ flag_self, const uint32_t * __restrict__ flag_peer,
-                           uint32_t * __restrict__ ar_error, const float * __restrict__ post_w,
-                           const StepParams * __restrict__ d_params,
-                           uint32_t seq_off, int32_t dim, float eps, int32_t batch,
-                           ArSync * __restrict__ sync) {
-    constexpr int kMaxV4 = 7; // 7 * 256 * 4 = 7168 >= 6656
-    const int tid  = threadIdx.x;
-    const int row  = blockIdx.y;
-    const uint32_t n_blocks = gridDim.x * gridDim.y;
-    __shared__ int s_go;
-
-    const uint32_t seq  = d_params->ar_seq_base + seq_off;
-    const size_t   slot = static_cast<size_t>(seq & 3u) * kArSlotElems;
-    const int      dim4 = dim >> 2;
-    const int      t    = blockIdx.x * kArThreads + tid; // thread index of the old 256-thread block
-    const size_t   row4 = static_cast<size_t>(row) * dim4;
-    const uint2 *  loc4 = reinterpret_cast<const uint2 *>(local_f16) + row4;
-    uint2 *        self4 = reinterpret_cast<uint2 *>(self_mapped_f16 + slot) + row4;
-
-    // 1. Publish my partial. Every thread fences its own stores before the block arrives.
+__global__ void k_ar_publish(const __half * __restrict__ local_f16,
+                             __half * __restrict__ self_mapped_f16,
+                             uint32_t * __restrict__ flag_self, const uint32_t * __restrict__ flag_peer,
+                             uint32_t * __restrict__ ar_error, const StepParams * __restrict__ d_params,
+                             uint32_t seq_off, int32_t n_elems, ArSync * __restrict__ sync) {
+    const uint32_t seq = d_params->ar_seq_base + seq_off;
+    const size_t slot = static_cast<size_t>(seq & 3u) * kArSlotElems;
+    const uint2 * loc4 = reinterpret_cast<const uint2 *>(local_f16);
+    uint2 * self4 = reinterpret_cast<uint2 *>(self_mapped_f16 + slot);
+    // Every thread fences its own stores before the block arrives.
+    const int t = blockIdx.x * kArThreads + threadIdx.x;
 #pragma unroll
-    for (int k = 0; k < kMaxV4; ++k) {
-        const int i4 = t + k * 256;
-        if (i4 < dim4) self4[i4] = loc4[i4];
+    for (int k = 0; k < kMaxArV4; ++k) {
+        const int i = t + k * gridDim.x * kArThreads;
+        if (i < (n_elems >> 2)) self4[i] = loc4[i];
     }
     __threadfence_system();
     __syncthreads();
-    if (tid == 0) {
-        const uint32_t arrived = __hip_atomic_fetch_add(&sync->arrive, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
-        if (arrived == n_blocks) {
-            __hip_atomic_store(flag_self, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            const bool ok = ar_wait_peer(flag_peer, seq, ar_error, d_params->ar_timeout_ticks,
-                                         d_params->ar_wait_ticks ? d_params->ar_wait_ticks + seq_off : nullptr);
-            s_go = ok ? 1 : 2;
-            __hip_atomic_store(&sync->go, static_cast<uint32_t>(s_go), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        } else {
-            while (__hip_atomic_load(&sync->go, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0) {}
-            s_go = static_cast<int>(__hip_atomic_load(&sync->go, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
-        }
-    }
-    __syncthreads();
-    if (s_go == 2) { ar_reset_on_leave(sync, n_blocks, batch); return; }
+    if (threadIdx.x != 0) return;
+    const uint32_t arrived = __hip_atomic_fetch_add(&sync->arrive, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+    if (arrived != gridDim.x) return;
+    sync->arrive = 0;
+    __hip_atomic_store(flag_self, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    sync->ready = ar_wait_peer(flag_peer, seq, ar_error, d_params->ar_timeout_ticks,
+                               d_params->ar_wait_ticks ? d_params->ar_wait_ticks + seq_off : nullptr);
+}
 
-    // 2. Sum with the peer's partial (same elements and conversions as the single-block kernel).
+template <bool kNorm>
+__global__ void k_ar_receive(float * __restrict__ x_res, float * __restrict__ ar_sum,
+                             const __half * __restrict__ local_f16, const __half * __restrict__ peer_mapped_f16,
+                             const float * __restrict__ post_w, const StepParams * __restrict__ d_params,
+                             uint32_t seq_off, int32_t dim, float eps, ArSync * __restrict__ sync) {
+    if (!sync->ready) return;
+    const int tid = threadIdx.x;
+    const int row = blockIdx.y;
+    const uint32_t seq = d_params->ar_seq_base + seq_off;
+    const size_t slot = static_cast<size_t>(seq & 3u) * kArSlotElems;
+    const int dim4 = dim >> 2;
+    const int t = blockIdx.x * kArThreads + tid;
+    const size_t row4 = static_cast<size_t>(row) * dim4;
+    const uint2 * loc4 = reinterpret_cast<const uint2 *>(local_f16) + row4;
+    float4 * sums = reinterpret_cast<float4 *>(ar_sum) + row4;
     const uint2 * peer4 = reinterpret_cast<const uint2 *>(peer_mapped_f16 + slot) + row4;
-    float4 v_reg[kMaxV4];
+    // Match the FMA chains of the original 256-thread block.
     float sum_sq = 0.0f;
 #pragma unroll
-    for (int k = 0; k < kMaxV4; ++k) {
+    for (int k = 0; k < kMaxArV4; ++k) {
         const int i4 = t + k * 256;
         if (i4 < dim4) {
             const uint2 lv = loc4[i4];
@@ -528,50 +501,45 @@ __global__ void k_ar_multi(float * __restrict__ x_res, float * __restrict__ ar_s
             const float2 p0 = __half22float2(*reinterpret_cast<const __half2 *>(&pv.x));
             const float2 p1 = __half22float2(*reinterpret_cast<const __half2 *>(&pv.y));
             const float4 v  = make_float4(l0.x + p0.x, l0.y + p0.y, l1.x + p1.x, l1.y + p1.y);
+            sums[i4] = v;
             if constexpr (kNorm) {
-                v_reg[k] = v;
                 sum_sq = fmaf(v.x, v.x, sum_sq);
                 sum_sq = fmaf(v.y, v.y, sum_sq);
                 sum_sq = fmaf(v.z, v.z, sum_sq);
                 sum_sq = fmaf(v.w, v.w, sum_sq);
-            } else {
-                reinterpret_cast<float4 *>(ar_sum)[row4 + i4] = v;
             }
         }
     }
-    if constexpr (!kNorm) { ar_reset_on_leave(sync, n_blocks, batch); return; }
+    if constexpr (!kNorm) return;
 
-    // 3. Post-norm reduction. The wave partials land in the same 8 slots as s_red[0..7] above.
+    // The final block of a row normalizes the entire row. All other blocks
+    // retire immediately after publishing their sums and wave partials.
+    __shared__ bool last;
     sum_sq = warp_reduce_sum(sum_sq);
-    if ((tid & 31) == 0) sync->part[row][blockIdx.x * (kArThreads / kWaveSize) + (tid >> 5)] = sum_sq;
+    if ((tid & 31) == 0) sync->part[row][t / kWaveSize] = sum_sq;
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        __threadfence();
-        (void)__hip_atomic_fetch_add(&sync->row_arrive[row], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        while (__hip_atomic_load(&sync->row_arrive[row], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < gridDim.x) {}
+        last = __hip_atomic_fetch_add(&sync->row_arrive[row], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x;
+        if (last) sync->row_arrive[row] = 0;
     }
     __syncthreads();
+    if (!last) return;
     const float * p = sync->part[row];
     // Same tree as the 8-wave block reduction: ((s0+s4)+(s2+s6)) + ((s1+s5)+(s3+s7)).
     const float v = ((p[0] + p[4]) + (p[2] + p[6])) + ((p[1] + p[5]) + (p[3] + p[7]));
     const float inv_rms = rsqrtf(v / static_cast<float>(dim) + eps);
     const float4 * pw4 = reinterpret_cast<const float4 *>(post_w);
-    float4 *      xr4  = reinterpret_cast<float4 *>(x_res) + row4;
-#pragma unroll
-    for (int k = 0; k < kMaxV4; ++k) {
-        const int i4 = t + k * 256;
-        if (i4 < dim4) {
-            const float4 w = pw4[i4];
-            float4 x = xr4[i4];
-            const float4 vr = v_reg[k];
-            x.x = fmaf(vr.x * inv_rms, w.x, x.x);
-            x.y = fmaf(vr.y * inv_rms, w.y, x.y);
-            x.z = fmaf(vr.z * inv_rms, w.z, x.z);
-            x.w = fmaf(vr.w * inv_rms, w.w, x.w);
-            xr4[i4] = x;
-        }
+    float4 * xr4 = reinterpret_cast<float4 *>(x_res) + row4;
+    for (int i = tid; i < dim4; i += kArThreads) {
+        const float4 w = pw4[i], vr = sums[i];
+        float4 x = xr4[i];
+        x.x = fmaf(vr.x * inv_rms, w.x, x.x);
+        x.y = fmaf(vr.y * inv_rms, w.y, x.y);
+        x.z = fmaf(vr.z * inv_rms, w.z, x.z);
+        x.w = fmaf(vr.w * inv_rms, w.w, x.w);
+        xr4[i] = x;
     }
-    ar_reset_on_leave(sync, n_blocks, batch);
 }
 
 __global__ void k_bcast_send_multi(const float * __restrict__ src_f32, __half * __restrict__ mapped_f16,
@@ -599,32 +567,9 @@ __global__ void k_bcast_send_multi(const float * __restrict__ src_f32, __half * 
     }
 }
 
-__global__ void k_bcast_recv_multi(float * __restrict__ dst_f32, const __half * __restrict__ mapped_f16,
-                                   const uint32_t * __restrict__ flag, uint32_t * __restrict__ ar_error,
-                                   const StepParams * __restrict__ d_params, uint32_t seq_off, int32_t n_elems,
-                                   ArSync * __restrict__ sync) {
-    __shared__ int s_go;
-    const uint32_t target = d_params->ar_seq_base + seq_off;
-    // One thread polls the host flag; the other blocks (all co-resident) wait on the VRAM relay.
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        const bool ok = ar_wait_peer(flag, target, ar_error, d_params->ar_timeout_ticks, nullptr);
-        __hip_atomic_store(&sync->go, ok ? 1u : 2u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-    }
-    while (__hip_atomic_load(&sync->go, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0) {}
-    if (threadIdx.x == 0) s_go = static_cast<int>(__hip_atomic_load(&sync->go, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
-    __syncthreads();
-    if (s_go == 1) {
-        const __half * src = mapped_f16 + static_cast<size_t>(target & 3u) * kArSlotElems;
-        const int n4 = n_elems >> 2;
-        const int stride = gridDim.x * blockDim.x;
-        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
-            const uint2 u = reinterpret_cast<const uint2 *>(src)[i];
-            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&u.x));
-            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
-            reinterpret_cast<float4 *>(dst_f32)[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
-        }
-    }
-    ar_reset_on_leave(sync, gridDim.x, 0);
+__global__ void k_bcast_wait_multi(const uint32_t * flag, uint32_t * ar_error,
+                                   const StepParams * params, uint32_t seq_off, ArSync * sync) {
+    sync->ready = ar_wait_peer(flag, params->ar_seq_base + seq_off, ar_error, params->ar_timeout_ticks, nullptr);
 }
 
 __global__ void k_ar_pack_q8_out(const __half * __restrict__ local_f16,
@@ -2043,13 +1988,15 @@ void launch_bcast_recv_f16(float * dst_f32, const __half * mapped_f16, const uin
                            const StepParams * d_params, uint32_t seq_off, int32_t n_elems,
                            ArSync * sync, hipStream_t stream) {
     if (n_elems <= 4 * ModelConfig::kHiddenSize) {
-        if (sync && ar_multi_enabled())
-            k_bcast_recv_multi<<<kBcastBlocks, kBcastThreads, 0, stream>>>(dst_f32, mapped_f16, flag, ar_error, d_params, seq_off, n_elems, sync);
-        else
+        if (sync && ar_multi_enabled()) {
+            k_bcast_wait_multi<<<1, 1, 0, stream>>>(flag, ar_error, d_params, seq_off, sync);
+            k_bcast_recv_f16_grid<<<kBcastBlocks, kBcastThreads, 0, stream>>>(dst_f32, mapped_f16, d_params, seq_off, n_elems, sync);
+        } else {
             k_bcast_recv_f16_single<<<1, 256, 0, stream>>>(dst_f32, mapped_f16, flag, ar_error, d_params, seq_off, n_elems);
+        }
     } else {
         k_bcast_wait<<<1, 1, 0, stream>>>(flag, ar_error, d_params, seq_off);
-        k_bcast_recv_f16_grid<<<32, 256, 0, stream>>>(dst_f32, mapped_f16, d_params, seq_off, n_elems);
+        k_bcast_recv_f16_grid<<<32, 256, 0, stream>>>(dst_f32, mapped_f16, d_params, seq_off, n_elems, nullptr);
     }
 }
 
@@ -2061,11 +2008,13 @@ void launch_ar_sum_f16(float * ar_sum, const __half * local_f16,
                        ArSync * sync, hipStream_t stream) {
     if (n_elems <= 4 * ModelConfig::kHiddenSize) {
         // The multi-block kernel is row-major like the fused variant, so it needs whole rows.
-        if (sync && ar_multi_enabled() && n_elems % ModelConfig::kHiddenSize == 0) {
+        if (sync && ar_multi_enabled() && n_elems > ModelConfig::kHiddenSize &&
+            n_elems % ModelConfig::kHiddenSize == 0) {
             const int rows = n_elems / ModelConfig::kHiddenSize;
-            k_ar_multi<false><<<dim3(256 / kArThreads, rows), kArThreads, 0, stream>>>(
-                nullptr, ar_sum, local_f16, self_mapped_f16, peer_mapped_f16, flag_self, flag_peer, ar_error, nullptr,
-                d_params, seq_off, ModelConfig::kHiddenSize, 0.0f, rows, sync);
+            k_ar_publish<<<256 / kArThreads * rows, kArThreads, 0, stream>>>(
+                local_f16, self_mapped_f16, flag_self, flag_peer, ar_error, d_params, seq_off, n_elems, sync);
+            k_ar_receive<false><<<dim3(256 / kArThreads, rows), kArThreads, 0, stream>>>(
+                nullptr, ar_sum, local_f16, peer_mapped_f16, nullptr, d_params, seq_off, ModelConfig::kHiddenSize, 0.0f, sync);
         } else {
             k_ar_sum_f16_single<<<1, 256, 0, stream>>>(ar_sum, local_f16, self_mapped_f16, peer_mapped_f16,
                                                         flag_self, flag_peer, ar_error, d_params, seq_off, n_elems, 0);
@@ -2090,11 +2039,13 @@ void launch_ar_post_rmsnorm_add_f16(float * x_res, float * ar_sum, const __half 
         const char * s = std::getenv("MUSE_FUSE_AR");
         return !(s && s[0] == '0' && s[1] == '\0');
     }();
-    if (env_fuse_ar && batch <= 4 && dim <= 7 * 256 * 4 && (dim & 3) == 0) {
-        if (sync && ar_multi_enabled()) {
-            k_ar_multi<true><<<dim3(256 / kArThreads, batch), kArThreads, 0, stream>>>(
-                x_res, ar_sum, local_f16, self_mapped_f16, peer_mapped_f16,
-                flag_self, flag_peer, ar_error, post_w, d_params, seq_off, dim, eps, batch, sync);
+    if (env_fuse_ar && batch <= 4 && dim <= kMaxArV4 * 256 * 4 && (dim & 3) == 0) {
+        // For one row the extra launch costs more than the parallel transfer saves.
+        if (batch > 1 && sync && ar_sum && ar_multi_enabled()) {
+            k_ar_publish<<<256 / kArThreads * batch, kArThreads, 0, stream>>>(
+                local_f16, self_mapped_f16, flag_self, flag_peer, ar_error, d_params, seq_off, batch * dim, sync);
+            k_ar_receive<true><<<dim3(256 / kArThreads, batch), kArThreads, 0, stream>>>(
+                x_res, ar_sum, local_f16, peer_mapped_f16, post_w, d_params, seq_off, dim, eps, sync);
         } else {
             k_ar_sum_post_rmsnorm_add_single<<<1, 256, 0, stream>>>(
                 x_res, local_f16, self_mapped_f16, peer_mapped_f16,

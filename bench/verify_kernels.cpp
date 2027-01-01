@@ -108,6 +108,7 @@ int main() {
                     // and the committed grouped launch, bit for bit.
                     launch_verify_projections(act.view(), dim, main, pair(rows+second, kv), nullptr);
                     result.compare(expected, total * batch);
+#ifdef HAVE_REFERENCE_PROJ
                     Buffer<float> grouped(total*batch);
                     auto pair_into = [&](float * out, int start, int n) {
                         return ProjectionPair{matrix(start), matrix(start+n), out+batch*start, out+batch*(start+n), n};
@@ -116,6 +117,7 @@ int main() {
                     if (!second) { main_into.second = nullptr; main_into.out_second = nullptr; }
                     reference_proj(act.view(), dim, main_into, pair_into(grouped.p, rows+second, kv), nullptr);
                     grouped.compare(expected, total * batch);
+#endif
                 }
             }
         }

@@ -11,4 +11,4 @@ flags=(-Iinclude -O3 -std=c++20 --offload-arch=gfx1101 --offload-arch=gfx1200)
 "$compiler" "${flags[@]}" --hip-link "$out/ar_bench.o" \
     "$BUILD_DIR/CMakeFiles/museglimmer-hip.dir/src/kernels/glimmer_ops.hip.o" \
     "$BUILD_DIR/CMakeFiles/museglimmer-hip.dir/src/kernels/fq4_gemm.hip.o" -o "$out/ar_bench"
-"$out/ar_bench"
+if [[ ${BUILD_ONLY:-0} != 1 ]]; then "$out/ar_bench" "$@"; fi
