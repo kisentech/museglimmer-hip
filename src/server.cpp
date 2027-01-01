@@ -125,13 +125,20 @@ bool is_client_disconnected(int fd) {
     struct pollfd pfd {};
     pfd.fd     = fd;
     pfd.events = POLLIN | POLLERR | POLLHUP;
+#ifdef POLLRDHUP
+    pfd.events |= POLLRDHUP;
+#endif
     int r = poll(&pfd, 1, 0);
     if (r < 0) return errno != EINTR;
     if (r == 0) return false;
     if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+#ifdef POLLRDHUP
+    if (pfd.revents & POLLRDHUP) return true;
+#endif
     if (pfd.revents & POLLIN) {
         char b = 0;
         ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
     }
     return false;
@@ -470,7 +477,8 @@ bool parse_atem_block(const std::string & text,
                       const std::string & header_recipient,
                       const std::vector<ToolDef> & tools,
                       std::vector<ToolCall> & out_calls,
-                      size_t & next_call_id) {
+                      size_t & next_call_id,
+                      const std::string & call_id_prefix = "call_") {
     const std::string inv_open  = "<atem:invoke name=\"";
     const std::string inv_close = "</atem:invoke>";
     const std::string par_open  = "<atem:parameter name=\"";
@@ -521,7 +529,7 @@ bool parse_atem_block(const std::string & text,
         }
 
         ToolCall tc;
-        tc.id = "call_" + std::to_string(next_call_id++);
+        tc.id = call_id_prefix + std::to_string(next_call_id++);
         tc.name = std::move(fn_name);
         tc.arguments_json = args.dump();
         out_calls.push_back(std::move(tc));
@@ -609,11 +617,14 @@ struct MuseGlimmerStreamParser {
     std::string content;
     std::vector<ToolCall> tool_calls;
     size_t next_call_id = 0;
+    std::string call_id_prefix = "call_";
 
     explicit MuseGlimmerStreamParser(const std::vector<ToolDef> & t,
                                       std::function<void(const std::string &)> on_r = nullptr,
-                                      std::function<void(const std::string &)> on_c = nullptr)
-        : tools(t), on_reasoning(std::move(on_r)), on_content(std::move(on_c)) {}
+                                      std::function<void(const std::string &)> on_c = nullptr,
+                                      std::string id_prefix = "call_")
+        : tools(t), on_reasoning(std::move(on_r)), on_content(std::move(on_c)),
+          call_id_prefix(std::move(id_prefix)) {}
 
     void emit_reasoning(const std::string & s) {
         if (s.empty()) return;
@@ -692,7 +703,7 @@ struct MuseGlimmerStreamParser {
     void end_message() {
         if (state == State::Body) {
             if (mode == Mode::Tool) {
-                if (!parse_atem_block(tool_buf, recipient, tools, tool_calls, next_call_id)) {
+                if (!parse_atem_block(tool_buf, recipient, tools, tool_calls, next_call_id, call_id_prefix)) {
                     // Fallback: if non-tool text leaked, preserve as content
                     if (!tool_buf.empty() && recipient != "self") emit_content(tool_buf);
                 }
@@ -1001,6 +1012,7 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
     const uint64_t cur_req_id = ++pcache.req_seq;
     const std::string comp_id = "chatcmpl-mg-" + std::to_string(cur_req_id);
     const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
+    const std::string call_id_prefix = "call_" + std::to_string(created_ts) + "_" + std::to_string(cur_req_id) + "_";
 
     bool client_alive = true;
     if (stream) {
@@ -1009,8 +1021,10 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream\r\n"
             "Cache-Control: no-cache\r\n"
+            "X-Accel-Buffering: no\r\n"
             "Connection: close\r\n"
-            "Access-Control-Allow-Origin: *\r\n\r\n";
+            "Access-Control-Allow-Origin: *\r\n\r\n"
+            ": keepalive\n\n";
         client_alive = send_all(fd, hdr, std::strlen(hdr));
         if (!client_alive) {
             std::printf("[req #%llu] client disconnected before generation (prompt=%zu)\n",
@@ -1183,6 +1197,7 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
                 client_alive = false;
                 return false;
             }
+            last_ka = std::chrono::steady_clock::now();
             return true;
         };
 
@@ -1198,12 +1213,14 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
                 Json delta = Json::object();
                 delta.set("content", dc);
                 emit_delta(std::move(delta));
-            });
+            },
+            call_id_prefix);
 
         if (client_alive) {
             engine.generate(prompt_ids, max_tokens, sp, stops, [&](int32_t id) {
                 parser.feed(tok.decode_token(id));
-                return client_alive;
+                if (!client_alive) return false;
+                return !should_abort();
             }, timings, img_ptr, on_prefill_done, should_abort, on_checkpoint);
         }
         parser.finish();
@@ -1260,7 +1277,7 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
 
     int32_t nonstream_tok_cnt = 0;
     auto out_ids = engine.generate(prompt_ids, max_tokens, sp, stops, [&](int32_t) {
-        if ((++nonstream_tok_cnt & 31) == 0 && is_client_disconnected(fd)) {
+        if ((++nonstream_tok_cnt & 7) == 0 && is_client_disconnected(fd)) {
             client_alive = false;
             return false;
         }
@@ -1274,7 +1291,7 @@ void handle_chat_impl(int fd, Engine & engine, const Tokenizer & tok, const Serv
         return;
     }
     pcache.save_checkpoint(engine, cur_req_id);
-    MuseGlimmerStreamParser parser(tools);
+    MuseGlimmerStreamParser parser(tools, nullptr, nullptr, call_id_prefix);
     for (int32_t id : out_ids) parser.feed(tok.decode_token(id));
     parser.finish();
 
@@ -1442,6 +1459,8 @@ bool run_http_server(Engine & engine, const Tokenizer & tok, const ServerConfig 
         snd_tv.tv_sec = 60;
         snd_tv.tv_usec = 0;
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+        int nodelay = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         int ka = 1, ka_idle = 60, ka_intvl = 10, ka_cnt = 6;
         setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
         setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &ka_idle, sizeof(ka_idle));
@@ -1596,6 +1615,56 @@ bool run_chat_codec_self_test() {
         buf.append("\x92\xE3\x81\xAB", 4);
         std::string d2 = extract_complete_utf8(buf);
         ok = ok && (d1 == "\xE4\xB8\x80" && d2 == "\xE7\xB7\x92\xE3\x81\xAB" && buf.empty());
+    }
+
+    // 4. Per-request unique tool_call_id prefix & chronological duplicate call_0 resolution
+    {
+        std::vector<ToolDef> tools;
+        MuseGlimmerStreamParser p1(tools, nullptr, nullptr, "call_100_1_");
+        p1.feed(" to=read_file"); p1.feed("<|message|>");
+        p1.feed("<atem:function_calls><atem:invoke name=\"read_file\"><atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke></atem:function_calls>");
+        p1.feed("<|eot|>");
+        p1.finish();
+
+        MuseGlimmerStreamParser p2(tools, nullptr, nullptr, "call_100_2_");
+        p2.feed(" to=bash"); p2.feed("<|message|>");
+        p2.feed("<atem:function_calls><atem:invoke name=\"bash\"><atem:parameter name=\"cmd\">ls</atem:parameter></atem:invoke></atem:function_calls>");
+        p2.feed("<|eot|>");
+        p2.finish();
+
+        ok = ok && p1.tool_calls.size() == 1 && p1.tool_calls[0].id == "call_100_1_0" &&
+                   p2.tool_calls.size() == 1 && p2.tool_calls[0].id == "call_100_2_0";
+
+        // Even when legacy conversation history reuses "call_0" across turns, earlier tool outputs
+        // must keep their original tool name and remain prefix-invariant.
+        Tokenizer dummy_tok;
+        ChatMessage u; u.role = "user"; u.content = "hi";
+        ChatMessage a1; a1.role = "assistant";
+        a1.tool_calls.push_back({"call_0", "read_file", "{\"path\":\"a.txt\"}"});
+        ChatMessage t1; t1.role = "tool"; t1.tool_call_id = "call_0"; t1.content = "hello";
+        ChatMessage a2; a2.role = "assistant";
+        a2.tool_calls.push_back({"call_0", "bash", "{\"cmd\":\"ls\"}"});
+        ChatMessage t2; t2.role = "tool"; t2.tool_call_id = "call_0"; t2.content = "a.txt";
+
+        std::string f1 = dummy_tok.format_chat({u, a1, t1}, "high", false);
+        std::string f2 = dummy_tok.format_chat({u, a1, t1, a2, t2}, "high", false);
+        ok = ok && (f2.compare(0, f1.size(), f1) == 0) &&
+                   (f2.find("<|start|>tool read_file<|message|><tool_output name=\"read_file\">") != std::string::npos) &&
+                   (f2.find("<|start|>tool bash<|message|><tool_output name=\"bash\">") != std::string::npos);
+    }
+
+    // 5. Client disconnect detection on graceful FIN (recv == 0)
+    {
+        int sv[2] = { -1, -1 };
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+            bool alive_before = !is_client_disconnected(sv[0]);
+            close(sv[1]);
+            bool dead_after = is_client_disconnected(sv[0]);
+            close(sv[0]);
+            ok = ok && alive_before && dead_after;
+        } else {
+            ok = false;
+        }
     }
 
     std::printf("[%s] museglimmer chat codec & JSON self-test\n", ok ? "PASS" : "FAIL");

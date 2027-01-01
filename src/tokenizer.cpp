@@ -688,13 +688,18 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
     }
     sys += ", \"user\".";
 
-    // Build tool_call_id -> function name map for resolving OpenAI tool messages
-    std::unordered_map<std::string, std::string> call_id_to_name;
+    // Build fallback tool_call_id -> function name map (first occurrence) while resolving
+    // chronologically per assistant turn so duplicate IDs (e.g. legacy "call_0") never
+    // rewrite earlier tool outputs and invalidate the KV prefix cache.
+    std::unordered_map<std::string, std::string> fallback_call_id_to_name;
     for (const auto & m : msgs) {
         for (const auto & tc : m.tool_calls) {
-            if (!tc.id.empty() && !tc.name.empty()) call_id_to_name[tc.id] = tc.name;
+            if (!tc.id.empty() && !tc.name.empty()) {
+                fallback_call_id_to_name.emplace(tc.id, tc.name);
+            }
         }
     }
+    std::unordered_map<std::string, std::string> active_call_id_to_name;
 
     std::string out = "<|start|>system<|message|>" + sys + "<|eot|>";
     for (size_t i = start_idx; i < msgs.size(); ++i) {
@@ -713,6 +718,9 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
                 }
                 for (size_t k = 0; k < m.tool_calls.size(); ++k) {
                     const auto & tc = m.tool_calls[k];
+                    if (!tc.id.empty() && !tc.name.empty()) {
+                        active_call_id_to_name[tc.id] = tc.name;
+                    }
                     out += "<|start|>assistant to=" + neutralise_header(tc.name) + "<|message|>" + render_atem_call(tc);
                     out += (k + 1 < m.tool_calls.size()) ? "<|eom|>" : end_token;
                 }
@@ -722,8 +730,13 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & msgs,
         } else if (m.role == "tool") {
             std::string tname = m.tool_name;
             if (tname.empty() && !m.tool_call_id.empty()) {
-                auto it = call_id_to_name.find(m.tool_call_id);
-                tname = (it != call_id_to_name.end()) ? it->second : m.tool_call_id;
+                if (auto it = active_call_id_to_name.find(m.tool_call_id); it != active_call_id_to_name.end()) {
+                    tname = it->second;
+                } else if (auto fit = fallback_call_id_to_name.find(m.tool_call_id); fit != fallback_call_id_to_name.end()) {
+                    tname = fit->second;
+                } else {
+                    tname = m.tool_call_id;
+                }
             }
             out += "<|start|>tool " + neutralise_header(tname) + "<|message|><tool_output name=\"" + neutralise_attr(tname) + "\">\n" +
                    render_msg_content(m) + "\n</tool_output><|eot|>";
